@@ -27,7 +27,13 @@ const REAL_DSH_HOME = process.env.WB_LEGACY_DSH_HOME
 const PRIVATE_DSH_HOME = String(process.env.WB_DSH_HOME || '').trim();
 if (PRIVATE_DSH_HOME) {
   try {
-    fs.mkdirSync(PRIVATE_DSH_HOME, { recursive: true });
+    // POSIX 上收紧到 0700：这个目录下有设备盐（以及上游可能写其他凭据）。
+    // ⚠️ mode 只在新建时生效；已存在时（比如之前用 umask 022 建的 0755）
+    //    必须再 chmod 一次才会修正。
+    fs.mkdirSync(PRIVATE_DSH_HOME, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(PRIVATE_DSH_HOME, 0o700); } catch { /* 只读挂载等 */ }
+    }
   } catch { /* 建不出来就让模块自己报 unwritable，别在启动时崩 */ }
 
   // 换目录不该换设备身份：老用户 ~/.dsh 里已有盐的话，先复制过来，
@@ -122,15 +128,74 @@ function resolveLibDir() {
   const home = process.env.USERPROFILE || process.env.HOME || '';
   const localApp = process.env.LOCALAPPDATA || '';
   const roamApp = process.env.APPDATA || '';
+  const isWin = process.platform === 'win32';
+
+  // 候选顺序：显式指定 → 随扩展打包的 → 同目录 → 各包管理器布局。
+  //
+  // ⚠️ npm / pnpm / yarn 的全局目录在三个平台上**完全不同**：
+  //    Windows  %APPDATA%\npm\node_modules
+  //    macOS    /usr/local/lib/node_modules、/opt/homebrew/lib/node_modules（Apple Silicon）
+  //             ~/.npm-global/lib/node_modules（常见的免 sudo 配置）
+  //    Linux    /usr/local/lib/node_modules、/usr/lib/node_modules
+  //             ~/.npm-global/lib/node_modules、~/.local/lib/node_modules
+  // 早先这里只写了 Windows 的两条，macOS/Linux 上通过 npm 全局装的 DSH 根本找不到 ——
+  // 表现是「模块找不到」而不是更明确的错误。
+  const npmGlobals = isWin
+    ? [
+      roamApp ? path.join(roamApp, 'npm', 'node_modules') : '',
+      localApp ? path.join(localApp, 'Programs', '@deepseek-ai', 'dsh', 'node_modules') : '',
+    ]
+    : [
+      '/usr/local/lib/node_modules',
+      '/usr/lib/node_modules',
+      '/opt/homebrew/lib/node_modules',            // macOS Apple Silicon
+      '/opt/local/lib/node_modules',               // MacPorts
+      home ? path.join(home, '.npm-global', 'lib', 'node_modules') : '',
+      home ? path.join(home, '.local', 'lib', 'node_modules') : '',
+    ];
 
   const candidates = [
     process.env.WB_CONNECT_LIB || '',                        // ① 显式指定
     path.join(here, '..', 'lib'),                            // ② 随扩展打包的 <ext>/lib
     path.join(here, 'lib'),                                  // ③ 代理同目录下的 lib
+    // ④ DSH profile（跨平台）
     home ? path.join(home, '.dsh', 'profiles', 'web', 'node_modules', 'dsh-connect-workbuddy', 'lib') : '',
-    localApp ? path.join(localApp, 'Programs', '@deepseek-ai', 'dsh', 'node_modules', 'dsh-connect-workbuddy', 'lib') : '',
-    roamApp ? path.join(roamApp, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules', 'dsh-connect-workbuddy', 'lib') : '',
+    // ⑤ 各平台 npm 全局布局（Windows 那两条本身就是 node_modules 目录，不再拼一层）
+    ...npmGlobals.map((d) => (d ? path.join(d, 'dsh-connect-workbuddy', 'lib') : '')),
   ].filter(Boolean);
+
+  // ⑥ pnpm 全局（结构不同：<global>/5/node_modules/...）
+  if (home) {
+    candidates.push(
+      path.join(home, '.local', 'share', 'pnpm', 'global', '5', 'node_modules', 'dsh-connect-workbuddy', 'lib')
+    );
+  }
+
+  // ⑦ nvm 多版本：~/.nvm/versions/node/<ver>/lib/node_modules —— 取最新三个版本试
+  if (!isWin && home) {
+    try {
+      const nvmRoot = path.join(home, '.nvm', 'versions', 'node');
+      const vers = fs.readdirSync(nvmRoot).sort().reverse();
+      for (const v of vers.slice(0, 3)) {
+        candidates.push(
+          path.join(nvmRoot, v, 'lib', 'node_modules', 'dsh-connect-workbuddy', 'lib')
+        );
+      }
+    } catch { /* 没装 nvm，正常 */ }
+  }
+
+  // ⑦ nvm 多版本：~/.nvm/versions/node/<ver>/lib/node_modules —— 取最新版本试一次
+  if (!isWin && home) {
+    try {
+      const nvmRoot = path.join(home, '.nvm', 'versions', 'node');
+      const vers = fs.readdirSync(nvmRoot).sort().reverse();
+      for (const v of vers.slice(0, 3)) {
+        candidates.push(
+          path.join(nvmRoot, v, 'lib', 'node_modules', 'dsh-connect-workbuddy', 'lib')
+        );
+      }
+    } catch { /* 没装 nvm，正常 */ }
+  }
 
   for (const dir of candidates) {
     try {
@@ -149,9 +214,39 @@ function resolveLibDir() {
 const LIB = resolveLibDir();
 
 // ── 加载插件模块 ──────────────────────────────────────────────────────────
+/**
+ * 找 host-heartbeat-*.js。
+ *
+ * ⚠️ 不能只 `find()` 取第一个：目录里可能因为覆盖升级残留**多个版本**，
+ *    而 `readdirSync` 的顺序依赖文件系统（Linux ext4 是哈希序、macOS APFS 是
+ *    名字序、Windows NTFS 是名字序）—— 「第一个」在三个平台上可能不是同一个文件。
+ *    这里优先读 lib/package.json 里登记的 `upstream.file`，取不到才退回名字序最后
+ *    一个（新的 hash 文件名通常字典序更大，虽不保证，但比随机好）。
+ */
 function findHeartbeatFile() {
-  const f = fs.readdirSync(LIB).find((n) => /^host-heartbeat-.*\.js$/.test(n));
-  if (!f) throw new Error(`在 ${LIB} 下找不到 host-heartbeat-*.js`);
+  const picked = fs.readdirSync(LIB).filter((n) => /^host-heartbeat-.*\.js$/.test(n));
+  if (!picked.length) throw new Error(`在 ${LIB} 下找不到 host-heartbeat-*.js`);
+
+  // ① 按登记的文件名取（正确路径）
+  let declared = '';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(LIB, 'package.json'), 'utf8'));
+    declared = pkg?.upstream?.file || '';
+  } catch { /* 没有 package.json（手工放置），走兜底 */ }
+  if (declared && picked.includes(declared)) {
+    if (picked.length > 1) {
+      console.warn(`⚠ ${LIB} 下有 ${picked.length} 个 host-heartbeat 文件，按 package.json 取 ${declared}`);
+    }
+    return path.join(LIB, declared);
+  }
+
+  // ② 兜底：名字序取最后一个，并明确警告有多个
+  picked.sort();
+  const f = picked[picked.length - 1];
+  if (picked.length > 1) {
+    console.warn(`⚠ ${LIB} 下有 ${picked.length} 个 host-heartbeat 文件，且无法按 package.json 判断，取 ${f}`);
+    console.warn(`   建议只保留一个，或让 lib/package.json 的 upstream.file 指向正确文件`);
+  }
   return path.join(LIB, f);
 }
 
@@ -245,7 +340,14 @@ const stores = {
 
 if (VAULT_ROOT) {
   for (const r of ['cn', 'global']) {
-    try { fs.mkdirSync(vaultDirFor(r), { recursive: true }); } catch { /* ignore */ }
+    const d = vaultDirFor(r);
+    try {
+      // 凭据目录：POSIX 上 0700。同样要注意「已存在时 mode 不生效」，补一次 chmod。
+      fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(d, 0o700); } catch { /* 只读挂载等，忽略 */ }
+      }
+    } catch { /* ignore */ }
   }
 }
 
@@ -348,11 +450,28 @@ function chatBaseOf(cred) {
   return isGlobalDomain(cred?.domain) ? GLOBAL_CHAT_BASE : CN_CHAT_BASE;
 }
 
+// resolve() 内部可能触发刷新（refreshToken 一次性）。同一个区域的并发
+// getCred 也必须共享一次 resolve，否则同样会撞「第二次用已作废的 refreshToken」。
+const resolveInflight = new Map();
+
 async function getCred(region = 'cn', force = false) {
   if (!force && cache[region]) return cache[region];
-  const cred = await stores[region].resolve(); // 内部会按需刷新
-  cache[region] = cred;
-  return cred;
+
+  const busy = resolveInflight.get(region);
+  if (busy) return busy;
+
+  const task = (async () => {
+    const cred = await stores[region].resolve(); // 内部会按需刷新
+    cache[region] = cred;
+    return cred;
+  })();
+
+  resolveInflight.set(region, task);
+  try {
+    return await task;
+  } finally {
+    resolveInflight.delete(region);
+  }
 }
 
 // ── 多账号池 ──────────────────────────────────────────────────────────────
@@ -371,6 +490,118 @@ function emptyPool() {
 
 const pool = { cn: emptyPool(), global: emptyPool() };
 
+// ── 幽灵账号（2026-11-30 Linux 实测）─────────────────────────────────────
+//
+// 症状：只有一个号，账号池却有两行；其中一行名字是空的，那一行的积分永远
+// 读不出来（`积分读取失败（）：fetch failed`）。模型列表里还多出一组同前缀的模型。
+//
+// 根因在上游 `workbuddyAccountId()`（host-heartbeat 内）：
+//     const stable = credential.uin ?? credential.uid ?? credential.nickname ?? "unknown";
+// 它用 `??`，而 `??` 只跳过 null/undefined —— **空字符串会被当成有效值**。
+// 上游 `parseWorkBuddyAuth()` 又把缺失的 uid 填成 `""` 而不是省略：
+//     uid: optionalCredentialField(identity["uid"], atRestKey) ?? "",
+// 于是「uin/uid/nickname 全空」的残缺凭据稳定塌缩成同一个 hash：
+//     stable = "" → id = e44e62b3dcc4513e9130fab5
+// 若字段是整个缺失（undefined），则落到字面量：
+//     stable = "unknown" → id = 93a0405ec2b2562ad1029675
+//
+// 这种账号的 `preferredAccountName()` 也返回 ""（三个字段都空），所以显示为无名。
+// 它不是真人账号，只是 vault 里一份被规范化掉身份的残缺副本 —— 必须剔除。
+const PHANTOM_ACCOUNT_IDS = new Set([
+  '93a0405ec2b2562ad1029675', // stable = "unknown"（字段整个缺失）
+  'e44e62b3dcc4513e9130fab5', // stable = ""（字段存在但全为空串）
+]);
+
+/**
+ * 这个账号是不是「结构上不可能对应真人」的幽灵条目？
+ *
+ * 判定按「有没有可用身份」而不是只看 id：
+ *   · 已知的两个塌缩 id → 一定是幽灵
+ *   · 没有 id → 无法取凭据，留着只会报错
+ *   · 没有名字 **且** id 是塌缩形态 → 幽灵
+ * 注意：**不能只因为「没名字」就删**。真实账号也可能暂时没有昵称
+ * （企业号、刚登录还没拉到资料），那种情况有正常 id，凭据能用。
+ */
+function isPhantomAccount(a) {
+  if (!a || typeof a.id !== 'string' || !a.id) return true;
+  if (PHANTOM_ACCOUNT_IDS.has(a.id)) return true;
+  return false;
+}
+
+/**
+ * 账号池清洗：剔除幽灵条目，并按「真实身份」去重。
+ *
+ * 去重的必要性：同一个账号可能同时以「有 uin 的完整凭据」和「只有 uid 的
+ * 残缺凭据」两种形态出现（vault 一份、桌面 .info 一份），它们的 id 不同，
+ * 但其实是同一个人。上游只按 id 去重，而这里 id 恰好不同，于是界面上两行。
+ *
+ * 身份键用**昵称**：uin/uid 在 accounts() 返回值里根本不暴露（只有 id），
+ * 所以只能拿昵称判重。保留凭据更「新」的那条（tokenExpiresAtMs 更大）。
+ */
+function sanitizeAccounts(list) {
+  const kept = [];
+  const seen = new Map(); // 昵称 → kept 下标
+
+  for (const a of Array.isArray(list) ? list : []) {
+    if (isPhantomAccount(a)) {
+      log(`忽略幽灵账号（id=${a?.id ?? '?'}，名称=${JSON.stringify(a?.accountName ?? '')}）`);
+      continue;
+    }
+
+    const name = String(a.accountName || '').trim();
+    const key = name ? name.toLowerCase() : null;
+
+    if (key && seen.has(key)) {
+      const i = seen.get(key);
+      const prev = kept[i];
+      if ((a.tokenExpiresAtMs || 0) > (prev.tokenExpiresAtMs || 0)) {
+        log(`账号「${name}」有重复条目，保留凭据更新的那条（${prev.id} → ${a.id}）`);
+        kept[i] = a;
+      } else {
+        log(`账号「${name}」有重复条目，保留原有那条（${prev.id}）`);
+      }
+      continue;
+    }
+
+    if (key) seen.set(key, kept.length);
+    kept.push(a);
+  }
+
+  return kept;
+}
+
+/**
+ * 把幽灵账号在磁盘上的 vault 文件删掉。
+ *
+ * 为什么必须删：`sanitizeAccounts` 只是「显示层」过滤。上游 `scanAll()` 每次
+ * 都会重新扫 vault 目录，只要那个文件还在，幽灵条目就会一次次被造出来 ——
+ * 而且 `syncVault()` 还可能在刷新时**重新写回**它。所以要在源头清掉。
+ *
+ * 安全边界（三条都满足才删）：
+ *   ① 只动我们自己 vault 目录（`WB_VAULT_DIR`），绝不碰用户的 ~/.dsh
+ *   ② 文件名必须是这 24 位十六进制 id 之一（精确匹配，不做通配）
+ *   ③ 只删这两个已知的「结构上不可能」的 id
+ */
+function purgePhantomVaultFiles(region = 'cn') {
+  const dir = vaultDirFor(region);
+  if (!dir) return 0; // 手动运行模式：不碰默认目录
+
+  let removed = 0;
+  for (const id of PHANTOM_ACCOUNT_IDS) {
+    const file = path.join(dir, `${id}.json`);
+    try {
+      if (!fs.existsSync(file)) continue;
+      fs.unlinkSync(file);
+      removed++;
+      log(`[${region}] 已删除幽灵账号的 vault 文件：${id}.json`);
+    } catch (e) {
+      // 删不掉不算致命（可能只读），显示层过滤仍然生效
+      log(`[${region}] 删除幽灵 vault 文件 ${id}.json 失败：${e?.message || e}`);
+    }
+  }
+  return removed;
+}
+
 async function listAccounts(region = 'cn') {
   const p = pool[region];
   if (p.accounts.length && Date.now() - p.loadedAt < POOL_TTL_MS) return p.accounts;
@@ -378,7 +609,14 @@ async function listAccounts(region = 'cn') {
   // 每次重新扫描前补齐旧 vault 的账号：用户可能在别的工具里刚加过账号
   try { importLegacyAccounts(region); } catch { /* 导入失败不影响列表 */ }
 
-  const list = await stores[region].accounts();
+  // 先清磁盘再扫描：否则这一轮还会读到刚被删掉的那两条
+  try { purgePhantomVaultFiles(region); } catch { /* 清理失败不影响列表 */ }
+
+  const raw = await stores[region].accounts();
+  const list = sanitizeAccounts(raw);
+  if (list.length !== raw.length) {
+    log(`[${region}] 账号池清洗：${raw.length} → ${list.length}（剔除幽灵/重复条目）`);
+  }
   p.accounts = list;
   p.loadedAt = Date.now();
 
@@ -391,24 +629,47 @@ async function listAccounts(region = 'cn') {
   return list;
 }
 
+// ⚠️ 刷新必须去重：refreshToken 是**一次性**的。
+// 多个并发请求（同一轮对话里有并发工具调用很常见）同时发现 token 过期、
+// 各自调一次 refreshNow()，第二个就会拿已经被第一个消费掉的 refreshToken 去换，
+// 上游判定失效 → 用户看到「登录反复失效」，而且可能把 vault 里的凭据也写坏。
+// 所以按 `${region}:${accountId}` 记住「正在刷新的那个 Promise」，后来的直接复用。
+const refreshInflight = new Map();
+
 async function credForAccount(accountId, region = 'cn') {
   const p = pool[region];
   const cached = p.tokens.get(accountId);
   if (cached && !stores[region].needsRefresh(cached)) return cached;
 
-  let cred = await stores[region].credentialFor(accountId);
-  if (!cred) return null;
-
-  if (stores[region].needsRefresh(cred)) {
-    try {
-      cred = await stores[region].refreshNow(cred);
-    } catch (e) {
-      log(`账号 ${accountId} 刷新失败：${whyFetchFailed(e)}`);
-      return null;
-    }
+  const key = `${region}:${accountId}`;
+  const busy = refreshInflight.get(key);
+  if (busy) {
+    log(`账号 ${accountId} 正在刷新中，等待同一个结果`);
+    return busy;
   }
-  p.tokens.set(accountId, cred);
-  return cred;
+
+  const task = (async () => {
+    let cred = await stores[region].credentialFor(accountId);
+    if (!cred) return null;
+
+    if (stores[region].needsRefresh(cred)) {
+      try {
+        cred = await stores[region].refreshNow(cred);
+      } catch (e) {
+        log(`账号 ${accountId} 刷新失败：${whyFetchFailed(e)}`);
+        return null;
+      }
+    }
+    p.tokens.set(accountId, cred);
+    return cred;
+  })();
+
+  refreshInflight.set(key, task);
+  try {
+    return await task;
+  } finally {
+    refreshInflight.delete(key);
+  }
 }
 
 // ── 积分余额 ──────────────────────────────────────────────────────────────
@@ -1104,6 +1365,25 @@ async function oauthPoll(loginId, region = 'cn') {
 }
 
 // ── 工具 ──────────────────────────────────────────────────────────────────
+/**
+ * 读账号池；失败时直接回 500 并返回 null，调用方 `if (!list) return;` 即可。
+ *
+ * 为什么要抽：`/accounts`、`/checkin/status`、`/checkin`、`/accounts/select`
+ * 四个端点里都有这同一段 8 行模板
+ *     let list = [];
+ *     try { list = await listAccounts(region); }
+ *     catch (e) { return send(res, 500, { error: { message: String(e?.message || e) } }); }
+ * 改动一处错误格式就要同步改四遍，很容易漏。
+ */
+async function requireAccounts(res, region) {
+  try {
+    return await listAccounts(region);
+  } catch (e) {
+    send(res, 500, { error: { message: String(e?.message || e) } });
+    return null;
+  }
+}
+
 function send(res, code, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
@@ -1118,8 +1398,7 @@ function send(res, code, obj, extraHeaders = null) {
 }
 
 /** 把「换号」事实变成响应头（没有换号就返回空对象）。 */
-function failoverHeaders(up) {
-  const fo = readFailover(up);
+function failoverHeaders(up) {  const fo = readFailover(up);
   if (!fo) return {};
   return {
     'x-wb-failover-from': encodeURIComponent(fo.fromName || fo.fromId || ''),
@@ -1678,6 +1957,18 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
 
 // 把 SSE 聚合成一次完整响应（客户端要 stream:false 时用）
 async function aggregate(res) {
+  // ⚠️ res.body 可能为 null：204、HEAD、或响应体已被上游消费过一次。
+  //    直接 .getReader() 会抛「Cannot read properties of null」，
+  //    而这个函数在「非流式请求」路径上，抛出去就是给客户端一个 500。
+  if (!res || !res.body) {
+    return {
+      id: 'wb-empty',
+      object: 'chat.completion',
+      created: Math.floor(Date.now() / 1000),
+      model: 'unknown',
+      choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }],
+    };
+  }
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = '';
@@ -1879,12 +2170,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/accounts' && req.method === 'GET') {
       const region = u.searchParams.get('region') === 'global' ? 'global' : 'cn';
       const withCredits = u.searchParams.get('credits') === '1';
-      let list = [];
-      try {
-        list = await listAccounts(region);
-      } catch (e) {
-        return send(res, 500, { error: { message: String(e?.message || e) } });
-      }
+      const list = await requireAccounts(res, region);
+      if (!list) return;
       const current = await pickCurrentAccount(region, list).catch(() => null);
 
       // 积分是「锦上添花」：任何账号读失败都只记 null，绝不让 /accounts 整个 500
@@ -1975,12 +2262,8 @@ const server = http.createServer(async (req, res) => {
     //   GET /checkin/status?region=cn → 每个账号 { checkedIn, streakDays, todayCredit }
     if (p === '/checkin/status' && req.method === 'GET') {
       const region = u.searchParams.get('region') === 'global' ? 'global' : 'cn';
-      let list = [];
-      try {
-        list = await listAccounts(region);
-      } catch (e) {
-        return send(res, 500, { error: { message: String(e?.message || e) } });
-      }
+      const list = await requireAccounts(res, region);
+      if (!list) return;
       const accounts = await Promise.all(list.map(async (a) => {
         const st = await checkinStatusFor(a.id, region)
           .catch((e) => ({ ok: false, error: 'EXCEPTION', message: String(e?.message || e) }));
@@ -2000,12 +2283,8 @@ const server = http.createServer(async (req, res) => {
       const region = body.__region === 'global' ? 'global' : 'cn';
       const ids = Array.isArray(body.ids) && body.ids.length ? body.ids : null;
 
-      let list = [];
-      try {
-        list = await listAccounts(region);
-      } catch (e) {
-        return send(res, 500, { error: { message: String(e?.message || e) } });
-      }
+      const list = await requireAccounts(res, region);
+      if (!list) return;
       const targets = ids ? list.filter((a) => ids.includes(a.id)) : list;
 
       const results = await Promise.all(targets.map(async (a) => {
@@ -2264,6 +2543,90 @@ const server = http.createServer(async (req, res) => {
     res.end();
   }
 });
+
+// ── 离线自检：账号池净化 ───────────────────────────────────────────────────
+// 不读凭据、不联网，只验证 sanitizeAccounts / isPhantomAccount 的判定。
+//   node proxy/workbuddy-proxy.mjs --selftest
+// 放在 listen 之前，--selftest 时直接退出，不会起服务。
+if (argv.includes('--selftest')) {
+  let pass = 0;
+  let fail = 0;
+  const eq = (label, actual, expected) => {
+    const a = JSON.stringify(actual);
+    const e = JSON.stringify(expected);
+    const ok = a === e;
+    console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : `\n      实际 ${a}\n      期望 ${e}`}`);
+    ok ? pass++ : fail++;
+  };
+
+  console.log('=== 1. 幽灵 id 必须被剔除 ===');
+  eq('stable="unknown" 的 id', isPhantomAccount({ id: '93a0405ec2b2562ad1029675', accountName: '' }), true);
+  eq('stable="" 的 id', isPhantomAccount({ id: 'e44e62b3dcc4513e9130fab5', accountName: 'klx' }), true);
+
+  console.log('\n=== 2. 正常账号必须保留 ===');
+  eq('有名字有 id', isPhantomAccount({ id: 'ac797d1fcce701d3a90fb7a0', accountName: 'klx' }), false);
+  eq('名字含空格', isPhantomAccount({ id: 'ac797d1fcce701d3a90fb7a0', accountName: ' klx ' }), false);
+  eq('★ 无名字但有正常 id（企业号/刚登录）', isPhantomAccount({ id: 'ac797d1fcce701d3a90fb7a0', accountName: '' }), false);
+  eq('id 缺失', isPhantomAccount({ accountName: 'klx' }), true);
+  eq('id 为空串', isPhantomAccount({ id: '', accountName: 'klx' }), true);
+  eq('null 条目', isPhantomAccount(null), true);
+
+  console.log('\n=== 3. 同一账号两种 id 形态应合并 ===');
+  {
+    const input = [
+      { id: 'a8705e9b5c045890702193d3', accountName: 'klx', tokenExpiresAtMs: 100 },
+      { id: 'ac797d1fcce701d3a90fb7a0', accountName: 'klx', tokenExpiresAtMs: 200 },
+    ];
+    const out = sanitizeAccounts(input);
+    eq('合并后剩 1 条', out.length, 1);
+    eq('保留凭据更新的那条', out[0].id, 'ac797d1fcce701d3a90fb7a0');
+  }
+
+  console.log('\n=== 4. 不同账号不能被误合并 ===');
+  {
+    const input = [
+      { id: 'a8705e9b5c045890702193d3', accountName: 'klx' },
+      { id: 'ac797d1fcce701d3a90fb7a0', accountName: '大王' },
+    ];
+    eq('两条都保留', sanitizeAccounts(input).length, 2);
+  }
+
+  console.log('\n=== 5. 完整场景：一真一幽灵（Linux 实测形态）===');
+  {
+    const input = [
+      { id: 'ac797d1fcce701d3a90fb7a0', accountName: 'klx', tokenExpiresAtMs: 999 },
+      { id: 'e44e62b3dcc4513e9130fab5', accountName: '', tokenExpiresAtMs: 0 },
+    ];
+    const out = sanitizeAccounts(input);
+    eq('只剩真实账号', out.length, 1);
+    eq('留下的是 klx', out[0].accountName, 'klx');
+  }
+
+  console.log('\n=== 6. 空输入 / 异常输入 ===');
+  eq('空数组', sanitizeAccounts([]).length, 0);
+  eq('非数组', sanitizeAccounts(null).length, 0);
+  eq('全是幽灵', sanitizeAccounts([{ id: '93a0405ec2b2562ad1029675' }]).length, 0);
+
+  console.log('\n=== 7. 无名字的真实账号不能被删（防误伤）===');
+  {
+    const input = [
+      { id: 'ac797d1fcce701d3a90fb7a0', accountName: '' },
+      { id: 'b1234567890abcdef1234567', accountName: '' },
+    ];
+    eq('两条无名真账号都保留', sanitizeAccounts(input).length, 2);
+  }
+
+  console.log('\n=== 8. 刷新去重表的存在性 ===');
+  // 并发刷新去重是「一次性 refreshToken」的唯一防线。
+  // 这里只能验证结构存在，真正的并发行为要跑 E2E（见 proxy/tests）。
+  eq('refreshInflight 是 Map', refreshInflight instanceof Map, true);
+  eq('resolveInflight 是 Map', resolveInflight instanceof Map, true);
+  eq('初始为空', refreshInflight.size === 0 && resolveInflight.size === 0, true);
+
+  console.log(`\n========== 通过 ${pass} / 失败 ${fail} ==========`);
+  process.exit(fail ? 1 : 0);
+}
+
 
 server.listen(PORT, '127.0.0.1', async () => {
   const actualPort = server.address().port;

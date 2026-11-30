@@ -234,7 +234,8 @@ function migrateLegacyStorage(context) {
       if (!fs.existsSync(src)) continue;
       try {
         if (fs.existsSync(dst) && fs.readdirSync(dst).length) continue; // 已有数据，不覆盖
-        fs.mkdirSync(parent, { recursive: true });
+        // 迁移目标是凭据目录，父目录也要收紧（cpSync 会继承源权限，但新建的父目录不会）
+        fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
         fs.cpSync(src, dst, { recursive: true });
         log(`已从旧目录迁移 ${sub}：${oldId} → ${curId}`);
       } catch (e) {
@@ -290,7 +291,15 @@ async function ensureProxy(context) {
   for (const d of [vaultDir, dshHome]) {
     try {
       // POSIX 上收紧到 0700：里面是凭据和设备盐
+      //
+      // ⚠️ `mkdirSync(mode)` **只在新建时生效**。如果目录已经存在（比如之前用
+      //    umask 022 建的，权限是 0755），再调一次不会修正 —— 凭据就一直是
+      //    其他用户可以读的。所以额外 chmod 一次。
+      //    Windows 上 mode 被内核忽略，chmod 也可能抛，统一包 try/catch。
       fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(d, 0o700); } catch { /* 只读挂载等，忽略 */ }
+      }
     } catch { /* ignore */ }
   }
 
@@ -314,12 +323,13 @@ async function ensureProxy(context) {
   proxyState.child = child;
   proxyState.token = token;
 
+  // 记下 stderr 尾部：代理崩了（比如 node 版本太低）时要把原因带给用户，
+  // 只报 "code=1" 完全没法排查。提到外层，是因为就绪后的退出监听也要用。
+  const errTail = [];
+
   const port = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('代理启动超时（15 秒）')), 15_000);
     let buf = '';
-    // 记下 stderr 尾部：代理崩了（比如 node 版本太低）时要把原因带给用户，
-    // 只报 "code=1" 完全没法排查。
-    const errTail = [];
     child.stdout.on('data', (d) => {
       const s = d.toString();
       buf += s;
@@ -354,6 +364,19 @@ async function ensureProxy(context) {
   proxyState.url = `http://127.0.0.1:${port}/v1`;
   output.appendLine('代理已就绪 ' + proxyState.url);
   log('代理端口 ' + port);
+
+  // 就绪之后再挂一个退出监听：代理在运行期崩掉（OOM、上游模块抛未捕获异常）
+  // 时，各处的 fetch 只会报「fetch failed」，用户根本看不出是代理没了。
+  // 这里显式说一句，并把 stderr 尾部带出来。
+  child.on('exit', (code) => {
+    if (proxyState.child !== child) return; // 已被主动关闭/替换
+    proxyState.child = null;
+    proxyState.url = '';
+    const tail = errTail.slice(-4).join('\n');
+    output.appendLine(`[proxy] 代理进程已退出（code=${code}）${tail ? '\n' + tail : ''}`);
+    setStatusBar('error', '$(warning) WorkBuddy 代理已退出', '点这里重试');
+    log('代理进程退出 code=' + code);
+  });
 }
 
 // ── 账号 ──────────────────────────────────────────────────────────
@@ -373,12 +396,7 @@ function normRegion(r) {
 }
 
 async function fetchAccounts(region = 'cn') {
-  const res = await fetch(baseUrl() + '/accounts?region=' + normRegion(region), {
-    headers: { authorization: 'Bearer ' + getApiKey() },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) throw new Error(`GET /accounts 返回 HTTP ${res.status}`);
-  return res.json();
+  return proxyJson('/accounts?region=' + normRegion(region));
 }
 
 /** 查剩余积分。不传 accountId 时用代理侧该区域的「当前账号」。 */
@@ -387,24 +405,13 @@ async function fetchCredits(accountId, force = false, region = 'cn') {
   if (accountId) q.set('id', accountId);
   if (force) q.set('force', '1');
   q.set('region', normRegion(region));
-  const res = await fetch(baseUrl() + '/credits?' + q.toString(), {
-    headers: { authorization: 'Bearer ' + getApiKey() },
-    signal: AbortSignal.timeout(20_000),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j?.error?.message || `HTTP ${res.status}`);
+  const j = await proxyJson('/credits?' + q.toString(), { timeout: 20_000 });
   return { ...j, region: j?.region || normRegion(region) };
 }
 
 /** 账号列表 + 每个账号的剩余积分（代理侧并行查询）。 */
 async function fetchAccountsWithCredits(region = 'cn') {
-  const res = await fetch(baseUrl() + '/accounts?credits=1&region=' + normRegion(region), {
-    headers: { authorization: 'Bearer ' + getApiKey() },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j?.error?.message || `GET /accounts 返回 HTTP ${res.status}`);
-  return j;
+  return proxyJson('/accounts?credits=1&region=' + normRegion(region), { timeout: 30_000 });
 }
 
 /**
@@ -431,13 +438,7 @@ async function fetchPool({ withCredits = false } = {}) {
 // ── 每日签到 ──────────────────────────────────────────────────────
 // 逻辑放在代理里（和聊天共用同一份 token），这里只负责调用和展示。
 async function fetchCheckinStatus(region = 'cn') {
-  const res = await fetch(baseUrl() + '/checkin/status?region=' + normRegion(region), {
-    headers: { authorization: 'Bearer ' + getApiKey() },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j?.error?.message || `GET /checkin/status 返回 HTTP ${res.status}`);
-  return j;
+  return proxyJson('/checkin/status?region=' + normRegion(region), { timeout: 30_000 });
 }
 
 /** 两个区域的签到状态并成 Map(id → 状态)；拿不到就是空 Map。 */
@@ -607,6 +608,10 @@ async function maybeAutoCheckin(context) {
     target.setHours(2, 5, 0, 0);
     const waitMs = Math.max(1000, target - now);
     const timer = setTimeout(() => {
+      // ⚠️ 醒来后必须**重新进入**这个函数，不能带着等待前的 `day` 往下走：
+      //    · 等到 02:05 时已经跨天，旧的 day 记进去会导致今天还能再签一次
+      //    · 这期间用户可能关掉了 autoCheckin，也可能已经手动签过
+      //    重入一次就自动重新读设置、重新算 day、重新判「今天是否已跑过」。
       maybeAutoCheckin(context).catch((e) => output.appendLine('自动签到异常：' + (e?.message || e)));
     }, waitMs);
     if (typeof timer.unref === 'function') timer.unref();
@@ -1204,11 +1209,22 @@ function modelsConfigPath(context) {
   } catch { /* 继续 */ }
 
   // ③ 兜底：按平台约定 + 变体名拼
-  const appData = process.env.APPDATA
-    || (process.env.HOME ? path.join(process.env.HOME, '.config') : '');
-  const base = process.platform === 'darwin'
-    ? (process.env.HOME ? path.join(process.env.HOME, 'Library', 'Application Support') : '')
-    : appData;
+  //
+  // 三端各自的「用户配置根」：
+  //   Windows  %APPDATA%                        （Roaming）
+  //   macOS    ~/Library/Application Support
+  //   Linux    $XDG_CONFIG_HOME 或 ~/.config     ← 必须尊重 XDG，否则
+  //            $XDG_CONFIG_HOME=~/cfg 的用户会拿到错路径
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  let base = '';
+  if (process.platform === 'darwin') {
+    base = home ? path.join(home, 'Library', 'Application Support') : '';
+  } else if (process.platform === 'win32') {
+    base = process.env.APPDATA || (home ? path.join(home, 'AppData', 'Roaming') : '');
+  } else {
+    // Linux / 其他 POSIX
+    base = process.env.XDG_CONFIG_HOME || (home ? path.join(home, '.config') : '');
+  }
   return base
     ? path.join(base, userDataDirName(), 'User', 'chatLanguageModels.json')
     : '';
@@ -1367,6 +1383,302 @@ async function autoSyncGroups(context, { silent = true } = {}) {
     for (const n of result.removed) output.appendLine('  - ' + n);
   }
   return result;
+}
+
+// ── 命令实现（与注册分离）──────────────────────────────────────────
+// 这些函数原本直接内联在 activate() 的 registerCommand 回调里，activate 因此
+// 长到 500 多行，改任何一条命令都要在几百行里找位置。现在拆出来：
+//   · 函数名 = 命令语义，便于 grep
+//   · 错误处理统一交给 registerCommand()（见上面）
+//   · 需要 provider 的函数把 provider 当参数传（不在 activate 里用闭包）
+
+/**
+ * `WorkBuddy: 登录账号` —— 选区域 → 发起 OAuth → 开浏览器 → 轮询 → 收尾。
+ *
+ * 收尾这一段有实际价值，别简化掉：
+ *   · 记下登录前已有账号，用来识别「浏览器沿用了旧会话」这个坑
+ *   · 登录成功后清模型缓存、清账号数缓存、补分组、刷积分
+ */
+async function cmdLogin(context, provider) {
+  // ① 选区域
+  const regionPick = await vscode.window.showQuickPick(
+    [
+      { label: '国内版（CodeBuddy 账号）', description: 'www.codebuddy.cn', region: 'cn', recommended: true },
+      { label: '国际版（WorkBuddy 账号）', description: 'www.workbuddy.ai', region: 'global' },
+    ],
+    { placeHolder: '选择要登录的区域' }
+  );
+  if (!regionPick) return;
+  const region = regionPick.region;
+
+  // 记下登录前已有账号：登录完如果还是其中某个，说明浏览器用的是旧会话，
+  // 用户以为换了账号其实没换。
+  let beforeIds = new Set();
+  try {
+    beforeIds = new Set((await fetchPool()).map((a) => a.id));
+  } catch { /* 拿不到就不做这个判断 */ }
+
+  // ② 发起登录
+  let started;
+  try {
+    started = await oauthStart(region);
+  } catch (e) {
+    vscode.window.showErrorMessage('WorkBuddy：发起登录失败 — ' + (e?.message || e));
+    return;
+  }
+  output.appendLine(`OAuth 发起：${started.verificationUri}`);
+
+  // ③ 打开浏览器
+  const opened = await vscode.env.openExternal(vscode.Uri.parse(started.verificationUri));
+  if (!opened) {
+    const copy = await vscode.window.showWarningMessage(
+      '无法自动打开浏览器，请手动复制这个链接登录：',
+      { modal: true, detail: started.verificationUri },
+      '复制链接'
+    );
+    if (copy === '复制链接') await vscode.env.clipboard.writeText(started.verificationUri);
+  }
+
+  // ④ 轮询（在状态栏显示进度，用户可随时取消）
+  const account = await vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: 'WorkBuddy 登录中',
+      cancellable: true,
+    },
+    async (progress, cancelToken) => {
+      const deadline = Date.now() + (started.expiresIn || 600) * 1000;
+      let tick = 0;
+      while (Date.now() < deadline) {
+        if (cancelToken.isCancellationRequested) return { cancelled: true };
+
+        await new Promise((r) => setTimeout(r, 2000));
+        tick++;
+        if (tick % 5 === 0) {
+          progress.report({ message: `等待浏览器完成登录…（还剩 ${Math.round((deadline - Date.now()) / 1000)} 秒）` });
+        }
+
+        let r;
+        try {
+          r = await oauthPoll(started.loginId, region);
+        } catch {
+          continue; // 网络抖动，继续轮询
+        }
+        if (r.done) {
+          if (r.account) return { account: r.account };
+          return { error: r.error || '登录失败' };
+        }
+      }
+      return { error: '登录超时，请重新发起' };
+    }
+  );
+
+  // ⑤ 结果处理
+  if (account?.cancelled) {
+    vscode.window.showInformationMessage('WorkBuddy：已取消登录');
+    return;
+  }
+  if (account?.error) {
+    vscode.window.showErrorMessage('WorkBuddy：登录失败 — ' + account.error);
+    output.appendLine('登录失败：' + account.error);
+    return;
+  }
+  if (!account?.account) return;
+
+  cachedModels = null;
+  accountCountCache = { value: -1, at: 0 }; // 强制重新查
+  await context.globalState.update(PROMPT_KEY, false);
+  provider._onDidChange.fire();
+  const wasExisting = beforeIds.has(account.account.id);
+  output.appendLine(
+    `登录成功 → ${account.account.name}（${account.account.id}）` +
+    (wasExisting ? '  ← 这个账号之前已经登录过' : '')
+  );
+  if (wasExisting) {
+    // 浏览器里还留着上一个账号的登录状态时，点授权页会自动沿用旧账号
+    const pick = await vscode.window.showWarningMessage(
+      `WorkBuddy：这个账号「${account.account.name}」之前已经登录过了，账号数没有增加。`,
+      {
+        modal: true,
+        detail:
+          '要添加另一个账号，请先在浏览器里退出 WorkBuddy / CodeBuddy 登录，' +
+          '或者用无痕窗口打开授权页，然后再执行一次「WorkBuddy: 登录账号」。',
+      },
+      '重新登录'
+    );
+    if (pick === '重新登录') {
+      vscode.commands.executeCommand('connect-workbuddy.login');
+      return;
+    }
+  } else {
+    vscode.window.showInformationMessage(
+      `WorkBuddy：已登录「${account.account.name}」，模型列表已刷新`
+    );
+  }
+  await refreshPoolSnapshot({ force: true });
+  await refreshCreditsStatus();
+  // 新账号 → 顺手把模型分组补齐（失败不打扰用户，日志里有）
+  await autoSyncGroups(context, { silent: true });
+}
+
+/** `WorkBuddy: 刷新模型列表` —— 清缓存、重新拉、顺手刷积分。 */
+async function cmdRefreshModels(provider) {
+  cachedModels = null;
+  provider._onDidChange.fire();
+  const list = await fetchModels(true);
+  vscode.window.showInformationMessage(`WorkBuddy：已刷新 ${list.length} 个模型`);
+  // 顺手把积分也刷一下（用户主动刷新的语义）
+  await refreshCreditsStatus();
+}
+
+/** `WorkBuddy: 每日签到` —— 带进度提示跑一轮。 */
+async function cmdCheckin() {
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'WorkBuddy 签到中…' },
+    () => performCheckin({ silent: false })
+  );
+}
+
+/** `WorkBuddy: 检查更新` —— 先重探代理（用户可能刚改设置），再查。 */
+async function cmdCheckUpdates() {
+  invalidateProxyCache();
+  const proxy = detectProxyUrl();
+  output.appendLine(`[更新] 代理：${proxy || '（无，直连）'}`);
+  await checkForUpdates({ silent: false, force: true });
+}
+
+/**
+ * `WorkBuddy: 重置更新检查计时`
+ * 排查用：想立刻验证启动自动检查，不用去改 VS Code 的 state.vscdb。
+ */
+async function cmdResetUpdateCheck(context) {
+  await context.globalState.update(UPDATE_LAST_CHECK_KEY, 0);
+  const skipped = context.globalState.get(UPDATE_SKIP_KEY);
+  if (skipped) await context.globalState.update(UPDATE_SKIP_KEY, undefined);
+  output.appendLine('已重置更新检查计时' + (skipped ? `，并清掉「跳过 ${skipped}」` : ''));
+  const p = await vscode.window.showInformationMessage(
+    'WorkBuddy：已重置更新检查计时，重载窗口后会重新自动检查更新。',
+    '立即重载'
+  );
+  if (p === '立即重载') vscode.commands.executeCommand('workbench.action.reloadWindow');
+}
+
+/** `WorkBuddy: 按账号生成模型分组` —— 写 chatLanguageModels.json。 */
+async function cmdSyncGroups(context, provider) {
+  let accounts = [];
+  try {
+    accounts = await fetchPool();
+  } catch (e) {
+    vscode.window.showErrorMessage('WorkBuddy：读取账号失败 — ' + (e?.message || e));
+    return;
+  }
+  if (!accounts.length) {
+    vscode.window.showWarningMessage('WorkBuddy：还没有账号，先登录再分组。');
+    return;
+  }
+
+  let result;
+  try {
+    result = syncAccountGroups(context, accounts);
+  } catch (e) {
+    const pick = await vscode.window.showErrorMessage(
+      'WorkBuddy：写分组配置失败 — ' + (e?.message || e),
+      '显示日志'
+    );
+    if (pick === '显示日志') output.show();
+    return;
+  }
+
+  output.appendLine(
+    `分组已同步：+${result.added.length} -${result.removed.length}（共 ${accounts.length} 组）`
+  );
+  for (const n of result.added) output.appendLine('  + ' + n);
+  for (const n of result.removed) output.appendLine('  - ' + n);
+
+  // provider 缓存要清掉，否则新组的模型列表还是旧的
+  cachedModels = null;
+  provider._onDidChange.fire();
+
+  const msg =
+    `已为 ${accounts.length} 个账号准备好模型分组` +
+    (result.added.length ? `（新增 ${result.added.length} 组）` : '') +
+    (result.removed.length ? `（移除 ${result.removed.length} 组）` : '');
+
+  const pick = await vscode.window.showInformationMessage(
+    msg,
+    '重载窗口生效',
+    '打开配置文件'
+  );
+  if (pick === '重载窗口生效') {
+    vscode.commands.executeCommand('workbench.action.reloadWindow');
+  } else if (pick === '打开配置文件') {
+    vscode.window.showTextDocument(vscode.Uri.file(result.file));
+  }
+}
+
+/**
+ * `WorkBuddy: 切换账号` —— 只影响「不带 @accountId| 前缀」的模型
+ * （外部客户端用的裸模型名，或老版本客户端）。
+ */
+async function cmdSwitchAccount(provider) {
+  let info;
+  try {
+    // credits=1：顺手把每个账号的剩余积分也带回来，方便直接对比
+    info = await fetchPool({ withCredits: true });
+  } catch (e) {
+    vscode.window.showErrorMessage('WorkBuddy：读取账号失败 — ' + (e?.message || e));
+    return;
+  }
+  if (!info.length) {
+    vscode.window.showWarningMessage(
+      'WorkBuddy：没找到账号。请先安装并登录 WorkBuddy 桌面客户端。'
+    );
+    return;
+  }
+
+  const items = info.map((a) => {
+    const credit = formatCredits(a.credits);
+    return {
+      label: (a.isCurrent ? '$(check) ' : '$(account) ') + a.name,
+      description: [
+        credit === null ? '积分 —' : `${credit} 积分`,
+        REGION_LABEL[a.region] || a.region,
+        a.source,
+        a.desktopSelected ? '桌面端选中' : '',
+        a.isLastUsed ? '最近使用' : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      detail: `token 到期 ${a.tokenExpiresAt || '未知'}`,
+      id: a.id,
+      region: a.region,
+      isCurrent: a.isCurrent === true,
+    };
+  });
+
+  const pick = await vscode.window.showQuickPick(items, {
+    placeHolder: '选择当前 WorkBuddy 账号（影响不带账号前缀的模型调用）',
+    matchOnDescription: true,
+  });
+  if (!pick) return;
+  if (pick.isCurrent) {
+    vscode.window.showInformationMessage(
+      `已经在用「${pick.label.replace(/^\$\([^)]+\)\s*/, '')}」`
+    );
+    return;
+  }
+
+  try {
+    const r = await selectAccount(pick.id, pick.region);
+    cachedModels = null;
+    provider._onDidChange.fire();
+    output.appendLine(`已切换当前账号 → ${r?.current?.name || pick.id}`);
+    vscode.window.showInformationMessage(`WorkBuddy：已切换到「${r?.current?.name || pick.id}」`);
+    // 账号变了：状态栏跟踪的账号一起切过去，并绕过缓存拿新数字
+    await trackAccount(pick.id, { force: true, region: pick.region });
+  } catch (e) {
+    vscode.window.showErrorMessage('WorkBuddy：切换失败 — ' + (e?.message || e));
+  }
 }
 
 // ── 钱包：账号池总览 → 单账号明细 ─────────────────────────────────
@@ -1770,18 +2082,45 @@ async function showWallet(context) {
   }
 }
 
-async function selectAccount(id, region = 'cn') {
-  const body = { id };
-  if (region === 'global') body.region = 'global';
-  const res = await fetch(baseUrl() + '/accounts/select', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + getApiKey() },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
-  });
+/**
+ * 向本地代理发一个 JSON 请求，并把「非 2xx → 抛错」的模板收敛到一处。
+ *
+ * 为什么需要：`/accounts/select`、`/auth/start`、`/auth/poll`、`/checkin` 等
+ * 六七个调用点原本各写一遍
+ *     const res = await fetch(url, { method:'POST', headers:{…Bearer…}, body:… });
+ *     const j = await res.json().catch(() => ({}));
+ *     if (!res.ok) throw new Error(j?.error?.message || `HTTP ${res.status}`);
+ * 它们唯一的差别是路径、body 和超时，重复得很没意义。
+ *
+ * @param {string} path    代理侧路径（以 `/` 开头，不含 /v1）
+ * @param {object} opts
+ * @param {'GET'|'POST'} [opts.method] 默认 GET
+ * @param {object} [opts.body]         有 body 才发 POST 语义的 JSON
+ * @param {number} [opts.timeout]      毫秒，默认 10s
+ * @returns {Promise<any>} 解析后的 JSON（解析失败返回 {}）
+ */
+async function proxyJson(path, { method, body, timeout = 10_000 } = {}) {
+  const headers = { authorization: 'Bearer ' + getApiKey() };
+  const init = {
+    method: method || (body === undefined ? 'GET' : 'POST'),
+    headers,
+    signal: AbortSignal.timeout(timeout),
+  };
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+
+  const res = await fetch(baseUrl() + path, init);
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(j?.error?.message || `HTTP ${res.status}`);
   return j;
+}
+
+async function selectAccount(id, region = 'cn') {
+  const body = { id };
+  if (region === 'global') body.region = 'global';
+  return proxyJson('/accounts/select', { body });
 }
 
 // ── 首次使用引导 ──────────────────────────────────────────────────
@@ -1830,27 +2169,11 @@ async function promptLoginOnce(context, force = false) {
 
 // ── OAuth 登录 ────────────────────────────────────────────────────
 async function oauthStart(region) {
-  const res = await fetch(baseUrl() + '/auth/start', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + getApiKey() },
-    body: JSON.stringify({ region }),
-    signal: AbortSignal.timeout(35_000),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j?.error?.message || `HTTP ${res.status}`);
-  return j;
+  return proxyJson('/auth/start', { body: { region }, timeout: 35_000 });
 }
 
 async function oauthPoll(loginId, region) {
-  const res = await fetch(baseUrl() + '/auth/poll', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + getApiKey() },
-    body: JSON.stringify({ loginId, region }),
-    signal: AbortSignal.timeout(35_000),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j?.error?.message || `HTTP ${res.status}`);
-  return j;
+  return proxyJson('/auth/poll', { body: { loginId, region }, timeout: 35_000 });
 }
 
 // ── 拉模型清单 ────────────────────────────────────────────────────
@@ -1874,6 +2197,98 @@ async function fetchModels(force = false) {
   cachedAt = Date.now();
   log(`拿到 ${list.length} 个模型`);
   return list;
+}
+
+/**
+ * 思考内容的分批上报器。
+ *
+ * 为什么需要攒批：上游把 `reasoning_content` 拆成 1~4 字符的碎片（实测一次回答
+ * 121 个 delta），逐条上报会让 Copilot Chat 渲染成一长串「Thought for 1s」。
+ * 攒够 THINK_FLUSH_CHARS 再上报，一轮连续思考共用一个 runId，界面才是一整块。
+ *
+ * 权衡：攒批会让思考显示略滞后（80 字符 ≈ 20~40 字）。调小 → 更实时但 part 更多；
+ * 调大 → part 更少但更迟钝。80 是实测既连续又够及时的值。
+ *
+ * ⚠️ 必须过滤纯空白（2026-11-06 从 chatSessions/*.jsonl 取证）：WorkBuddy 大多数
+ * 模型的 reasoning_content 只返回空格和换行，真正的思考（如果有）混在 content 里。
+ * 不过滤的话每个工具调用前都会多出一个「内容只有一个空格」的思考块，全是噪音。
+ * ⚠️ 也不能逐块 trim —— `"the " + "cat"` 会粘成 `"thecat"`，只在整段判断时看空白。
+ *
+ * @param {vscode.ChatResponseStream} progress 上报目标
+ * @returns {{feedThinking(chunk:string):void, endThinkingRun():void, taken():boolean}}
+ */
+function createThinkingReporter(progress) {
+  const THINK_FLUSH_CHARS = 80;
+  let runId;
+  let buf = '';
+
+  const flush = () => {
+    if (!buf.trim()) {
+      buf = '';
+      return;
+    }
+    runId ??= crypto.randomUUID();
+    reportThinking(progress, buf, runId);
+    buf = '';
+  };
+
+  return {
+    /** 收到一段新的 reasoning_content。 */
+    feedThinking(chunk) {
+      buf += chunk;
+      if (buf.length >= THINK_FLUSH_CHARS) flush();
+    },
+    /** 思考结束（被正文 / 非空工具调用 / finish_reason 打断）：发完尾巴并另起一块。 */
+    endThinkingRun() {
+      flush();
+      runId = undefined;
+    },
+    /** 有没有产生过任何非空思考（供调用方决定是否上报统计）。 */
+    taken() {
+      return buf.length > 0;
+    },
+  };
+}
+
+/**
+ * 把代理返回的错误体翻译成一句人能看懂的话。
+ *
+ * 代理给的是「一句话 + 原始失败体」两段（`error.message` / `error.detail`），
+ * 而 detail 本身可能又是一个嵌套 JSON 信封（上游把整个响应塞在 msg 里）。
+ * 这段解析原本内联在 provideLanguageModelChatResponse 里，四层 try/catch 嵌套，
+ * 抽出来之后主流程只剩一行调用。
+ *
+ * @param {string} txt  响应原文
+ * @returns {string}    给用户看的消息（解析失败时返回原文）
+ */
+function parseUpstreamError(txt) {
+  const raw = String(txt || '');
+  let j;
+  try {
+    j = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+
+  const friendly = j?.error?.message;
+  const detail = j?.error?.detail;
+
+  // detail 可能是嵌套的 JSON 信封，取里面的 msg / displayMsg
+  let extra = typeof detail === 'string' ? detail : '';
+  if (extra) {
+    try {
+      const nested = JSON.parse(extra);
+      extra = nested?.msg || nested?.displayMsg || extra;
+    } catch { /* 不是 JSON，保持原样 */ }
+  }
+
+  if (friendly) {
+    // 两者内容重复时只留一份，否则拼起来啰嗦
+    return extra && !String(extra).includes(String(friendly))
+      ? `${friendly}：${String(extra).slice(0, 300)}`
+      : String(friendly);
+  }
+  return extra ? String(extra) : raw;
 }
 
 // ── 消息转换：VS Code → OpenAI ────────────────────────────────────
@@ -2318,28 +2733,7 @@ class WorkBuddyProvider {
 
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        let msg = txt;
-        try {
-          const j = JSON.parse(txt);
-          // 代理给的是「能看懂的一句话」+ 原始失败体，两个都要
-          const friendly = j?.error?.message;
-          const detail = j?.error?.detail;
-          if (friendly) {
-            let extra = typeof detail === 'string' ? detail : '';
-            // detail 可能是嵌套的 JSON 信封，取里面的 msg
-            if (extra) {
-              try {
-                const nested = JSON.parse(extra);
-                extra = nested?.msg || nested?.displayMsg || extra;
-              } catch { /* 保持原样 */ }
-            }
-            msg = extra && !String(extra).includes(String(friendly))
-              ? `${friendly}：${String(extra).slice(0, 300)}`
-              : String(friendly);
-          } else if (detail) {
-            msg = String(detail);
-          }
-        } catch { /* 保持原样 */ }
+        const msg = parseUpstreamError(txt);
         // 401/403 才和登录有关；其它状态码别让用户白重登一次
         const hint = res.status === 401 || res.status === 403
           ? '\n登录可能已失效：命令面板 → 「WorkBuddy: 登录账号」重新登录。'
@@ -2375,38 +2769,7 @@ class WorkBuddyProvider {
       // 记下来在收尾时上报给 Copilot Chat 用于绘制上下文占用。
       let usageReported = null;
 
-      // ── 思考批处理 ──────────────────────────────────────────────
-      // 上游把 reasoning_content 拆成 1~4 字符的碎片（实测一次回答 121 个 delta），
-      // 逐条上报会让 Copilot Chat 渲染成一长串「Thought for 1s」。
-      // 这里先攒够 THINK_FLUSH_CHARS 再上报，一轮连续思考共用一个 runId。
-      //
-      // 权衡：攒批会让思考显示略微滞后（80 字符 ≈ 20~40 个字）。调小 → 更实时但
-      // part 更多；调大 → part 更少但更迟钝。80 是实测下来既连续又够及时的值。
-      //
-      // ⚠️ 必须过滤纯空白（2026-11-06 从 chatSessions/*.jsonl 取证）：
-      //    WorkBuddy 大多数模型的 reasoning_content 只返回空格和换行，真正的
-      //    思考（如果有）混在 content 里。不过滤的话每个工具调用前都会多出一个
-      //    「内容只有一个空格」的思考块，界面上全是噪音。
-      const THINK_FLUSH_CHARS = 80;
-      let reasoningRunId;
-      let reasoningBuf = '';
-
-      const flushThinking = () => {
-        // 整段都是空白就丢弃（上游常有这种），否则原样上报 ——
-        // 不能逐块 trim，否则英文单词会被粘在一起（"the " + "cat" → "thecat"）。
-        if (!reasoningBuf.trim()) {
-          reasoningBuf = '';
-          return;
-        }
-        reasoningRunId ??= crypto.randomUUID();
-        reportThinking(progress, reasoningBuf, reasoningRunId);
-        reasoningBuf = '';
-      };
-      // 思考结束：先把尾巴发完，再清掉 runId，下一段思考才会另起一块
-      const endThinkingRun = () => {
-        flushThinking();
-        reasoningRunId = undefined;
-      };
+      const { feedThinking, endThinkingRun } = createThinkingReporter(progress);
 
       for await (const chunk of readSSE(res.body)) {
         if (token.isCancellationRequested) break;
@@ -2421,8 +2784,7 @@ class WorkBuddyProvider {
           // 思考内容：攒批上报，runId 在一轮内保持不变
           if (delta.reasoning_content) {
             reasoningChars += delta.reasoning_content.length;
-            reasoningBuf += delta.reasoning_content;
-            if (reasoningBuf.length >= THINK_FLUSH_CHARS) flushThinking();
+            feedThinking(delta.reasoning_content);
           }
 
           if (delta.content) {
@@ -3075,6 +3437,38 @@ function findInstalledLegacyExtension() {
   return null;
 }
 
+/**
+ * 注册一条命令，并把「异常 → 可读报错 + 显示日志按钮」这套模板收敛到一处。
+ *
+ * 为什么需要：11 条命令原本各写一遍
+ *     context.subscriptions.push(vscode.commands.registerCommand(id, async () => {
+ *       try { … } catch (e) { showErrorMessage(…'显示日志') }
+ *     }))
+ * 于是同样的错误处理散落在 300 多行里，任何一条改文案都要翻半天。
+ *
+ * @param {object} context 扩展上下文（用来登记 disposable）
+ * @param {string} id      命令 id（含 `connect-workbuddy.` 前缀）
+ * @param {string} label   失败时提示里用的中文名，如「刷新模型」
+ * @param {Function} fn    命令实现，可以是 async
+ */
+function registerCommand(context, id, label, fn) {
+  const disposable = vscode.commands.registerCommand(id, async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (e) {
+      log(`命令 ${id} 失败：`, e?.stack || e);
+      const pick = await vscode.window.showErrorMessage(
+        `WorkBuddy：${label}失败 — ${e?.message || e}`,
+        '显示日志'
+      );
+      if (pick === '显示日志') output.show();
+      return undefined;
+    }
+  });
+  context.subscriptions.push(disposable);
+  return disposable;
+}
+
 // ── 激活 / 停用 ───────────────────────────────────────────────────
 async function activate(context) {
   output = vscode.window.createOutputChannel('WorkBuddy for Copilot');
@@ -3193,332 +3587,21 @@ async function activate(context) {
   context.subscriptions.push(statusBar);
   setStatusBar('idle', '$(credit-card) WorkBuddy …', '正在读取 WorkBuddy 积分…');
 
-  // 手动刷新命令
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.refresh', async () => {
-      cachedModels = null;
-      provider._onDidChange.fire();
-      try {
-        const list = await fetchModels(true);
-        vscode.window.showInformationMessage(`WorkBuddy：已刷新 ${list.length} 个模型`);
-        // 顺手把积分也刷一下（用户主动刷新的语义）
-        await refreshCreditsStatus();
-      } catch (e) {
-        vscode.window.showErrorMessage('WorkBuddy：刷新失败 — ' + (e?.message || e));
-      }
-    })
-  );
-
-  // ── 每日签到 ──────────────────────────────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.checkin', async () => {
-      try {
-        await vscode.window.withProgress(
-          { location: vscode.ProgressLocation.Notification, title: 'WorkBuddy 签到中…' },
-          () => performCheckin({ silent: false })
-        );
-      } catch (e) {
-        vscode.window.showErrorMessage('WorkBuddy：签到失败 — ' + (e?.message || e));
-      }
-    })
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.showLogs', () => output.show())
-  );
-
-  // ── 检查更新 ──────────────────────────────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.checkUpdates', async () => {
-      try {
-        // 手动检查时重新探测代理：用户可能刚改完设置，不该被旧缓存拦住
-        invalidateProxyCache();
-        const proxy = detectProxyUrl();
-        output.appendLine(`[更新] 代理：${proxy || '（无，直连）'}`);
-        await checkForUpdates({ silent: false, force: true });
-      } catch (e) {
-        const pick = await vscode.window.showErrorMessage(
-          'WorkBuddy：检查更新失败 — ' + (e?.message || e),
-          '显示日志'
-        );
-        if (pick === '显示日志') output.show();
-      }
-    })
-  );
-
-  // 重置「每日检查」的节流计时，让下次启动重新走自动检查流程。
-  // 排查用：想立刻验证启动自动检查，不用去改 VS Code 的 state.vscdb。
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.resetUpdateCheck', async () => {
-      await context.globalState.update(UPDATE_LAST_CHECK_KEY, 0);
-      const skipped = context.globalState.get(UPDATE_SKIP_KEY);
-      if (skipped) await context.globalState.update(UPDATE_SKIP_KEY, undefined);
-      output.appendLine('已重置更新检查计时' + (skipped ? `，并清掉「跳过 ${skipped}」` : ''));
-      vscode.window.showInformationMessage(
-        'WorkBuddy：已重置更新检查计时，重载窗口后会重新自动检查更新。',
-        '立即重载'
-      ).then((p) => {
-        if (p === '立即重载') vscode.commands.executeCommand('workbench.action.reloadWindow');
-      });
-    })
-  );
-
-  // ── 钱包（账号池总览 → 单账号明细）───────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.showCredits', async () => {
-      try {
-        await showWallet(context);
-      } catch (e) {
-        const pick = await vscode.window.showErrorMessage(
-          'WorkBuddy：打开钱包失败 — ' + (e?.message || e),
-          '显示日志'
-        );
-        if (pick === '显示日志') output.show();
-      }
-    })
-  );
-
-  // ── 每个账号一个模型分组 ──────────────────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.syncGroups', async () => {
-      let accounts = [];
-      try {
-        accounts = await fetchPool();
-      } catch (e) {
-        vscode.window.showErrorMessage('WorkBuddy：读取账号失败 — ' + (e?.message || e));
-        return;
-      }
-      if (!accounts.length) {
-        vscode.window.showWarningMessage('WorkBuddy：还没有账号，先登录再分组。');
-        return;
-      }
-
-      let result;
-      try {
-        result = syncAccountGroups(context, accounts);
-      } catch (e) {
-        const pick = await vscode.window.showErrorMessage(
-          'WorkBuddy：写分组配置失败 — ' + (e?.message || e),
-          '显示日志'
-        );
-        if (pick === '显示日志') output.show();
-        return;
-      }
-
-      output.appendLine(
-        `分组已同步：+${result.added.length} -${result.removed.length}（共 ${accounts.length} 组）`
-      );
-      for (const n of result.added) output.appendLine('  + ' + n);
-      for (const n of result.removed) output.appendLine('  - ' + n);
-
-      // provider 缓存要清掉，否则新组的模型列表还是旧的
-      cachedModels = null;
-      provider._onDidChange.fire();
-
-      const msg =
-        `已为 ${accounts.length} 个账号准备好模型分组` +
-        (result.added.length ? `（新增 ${result.added.length} 组）` : '') +
-        (result.removed.length ? `（移除 ${result.removed.length} 组）` : '');
-
-      const pick = await vscode.window.showInformationMessage(
-        msg,
-        '重载窗口生效',
-        '打开配置文件'
-      );
-      if (pick === '重载窗口生效') {
-        vscode.commands.executeCommand('workbench.action.reloadWindow');
-      } else if (pick === '打开配置文件') {
-        vscode.window.showTextDocument(vscode.Uri.file(result.file));
-      }
-    })
-  );
-
-  // ── 登录（OAuth，不需要 WorkBuddy 桌面客户端）─────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.login', async () => {
-      // ① 选区域
-      const regionPick = await vscode.window.showQuickPick(
-        [
-          { label: '国内版（CodeBuddy 账号）', description: 'www.codebuddy.cn', region: 'cn', recommended: true },
-          { label: '国际版（WorkBuddy 账号）', description: 'www.workbuddy.ai', region: 'global' },
-        ],
-        { placeHolder: '选择要登录的区域' }
-      );
-      if (!regionPick) return;
-      const region = regionPick.region;
-
-      // 记下登录前已有账号：登录完如果还是其中某个，说明浏览器用的是旧会话，
-      // 用户以为换了账号其实没换。
-      let beforeIds = new Set();
-      try {
-        beforeIds = new Set((await fetchPool()).map((a) => a.id));
-      } catch { /* 拿不到就不做这个判断 */ }
-
-      // ② 发起登录
-      let started;
-      try {
-        started = await oauthStart(region);
-      } catch (e) {
-        vscode.window.showErrorMessage('WorkBuddy：发起登录失败 — ' + (e?.message || e));
-        return;
-      }
-      output.appendLine(`OAuth 发起：${started.verificationUri}`);
-
-      // ③ 打开浏览器
-      const opened = await vscode.env.openExternal(vscode.Uri.parse(started.verificationUri));
-      if (!opened) {
-        const copy = await vscode.window.showWarningMessage(
-          '无法自动打开浏览器，请手动复制这个链接登录：',
-          { modal: true, detail: started.verificationUri },
-          '复制链接'
-        );
-        if (copy === '复制链接') await vscode.env.clipboard.writeText(started.verificationUri);
-      }
-
-      // ④ 轮询（在状态栏显示进度，用户可随时取消）
-      const account = await vscode.window.withProgress(
-        {
-          location: vscode.ProgressLocation.Notification,
-          title: 'WorkBuddy 登录中',
-          cancellable: true,
-        },
-        async (progress, cancelToken) => {
-          const deadline = Date.now() + (started.expiresIn || 600) * 1000;
-          let tick = 0;
-          while (Date.now() < deadline) {
-            if (cancelToken.isCancellationRequested) return { cancelled: true };
-
-            await new Promise((r) => setTimeout(r, 2000));
-            tick++;
-            if (tick % 5 === 0) {
-              progress.report({ message: `等待浏览器完成登录…（还剩 ${Math.round((deadline - Date.now()) / 1000)} 秒）` });
-            }
-
-            let r;
-            try {
-              r = await oauthPoll(started.loginId, region);
-            } catch {
-              continue; // 网络抖动，继续轮询
-            }
-            if (r.done) {
-              if (r.account) return { account: r.account };
-              return { error: r.error || '登录失败' };
-            }
-          }
-          return { error: '登录超时，请重新发起' };
-        }
-      );
-
-      // ⑤ 结果处理
-      if (account?.cancelled) {
-        vscode.window.showInformationMessage('WorkBuddy：已取消登录');
-        return;
-      }
-      if (account?.error) {
-        vscode.window.showErrorMessage('WorkBuddy：登录失败 — ' + account.error);
-        output.appendLine('登录失败：' + account.error);
-        return;
-      }
-      if (account?.account) {
-        cachedModels = null;
-        accountCountCache = { value: -1, at: 0 }; // 强制重新查
-        await context.globalState.update(PROMPT_KEY, false);
-        provider._onDidChange.fire();
-        const wasExisting = beforeIds.has(account.account.id);
-        output.appendLine(
-          `登录成功 → ${account.account.name}（${account.account.id}）` +
-          (wasExisting ? '  ← 这个账号之前已经登录过' : '')
-        );
-        if (wasExisting) {
-          // 浏览器里还留着上一个账号的登录状态时，点授权页会自动沿用旧账号
-          const pick = await vscode.window.showWarningMessage(
-            `WorkBuddy：这个账号「${account.account.name}」之前已经登录过了，账号数没有增加。`,
-            {
-              modal: true,
-              detail:
-                '要添加另一个账号，请先在浏览器里退出 WorkBuddy / CodeBuddy 登录，' +
-                '或者用无痕窗口打开授权页，然后再执行一次「WorkBuddy: 登录账号」。',
-            },
-            '重新登录'
-          );
-          if (pick === '重新登录') {
-            vscode.commands.executeCommand('connect-workbuddy.login');
-            return;
-          }
-        } else {
-          vscode.window.showInformationMessage(
-            `WorkBuddy：已登录「${account.account.name}」，模型列表已刷新`
-          );
-        }
-        await refreshPoolSnapshot({ force: true });
-        await refreshCreditsStatus();
-        // 新账号 → 顺手把模型分组补齐（失败不打扰用户，日志里有）
-        await autoSyncGroups(context, { silent: true });
-      }
-    })
-  );
-
-  // 切换当前账号（只影响「不带 @accountId| 前缀」的模型，比如外部客户端用的裸模型名）
-  context.subscriptions.push(
-    vscode.commands.registerCommand('connect-workbuddy.switchAccount', async () => {
-      let info;
-      try {
-        // credits=1：顺手把每个账号的剩余积分也带回来，方便直接对比
-        info = await fetchPool({ withCredits: true });
-      } catch (e) {
-        vscode.window.showErrorMessage('WorkBuddy：读取账号失败 — ' + (e?.message || e));
-        return;
-      }
-      if (!info.length) {
-        vscode.window.showWarningMessage(
-          'WorkBuddy：没找到账号。请先安装并登录 WorkBuddy 桌面客户端。'
-        );
-        return;
-      }
-
-      const items = info.map((a) => {
-        const credit = formatCredits(a.credits);
-        return {
-          label: (a.isCurrent ? '$(check) ' : '$(account) ') + a.name,
-          description: [
-            credit === null ? '积分 —' : `${credit} 积分`,
-            REGION_LABEL[a.region] || a.region,
-            a.source,
-            a.desktopSelected ? '桌面端选中' : '',
-            a.isLastUsed ? '最近使用' : '',
-          ]
-            .filter(Boolean)
-            .join(' · '),
-          detail: `token 到期 ${a.tokenExpiresAt || '未知'}`,
-          id: a.id,
-          region: a.region,
-          isCurrent: a.isCurrent === true,
-        };
-      });
-
-      const pick = await vscode.window.showQuickPick(items, {
-        placeHolder: '选择当前 WorkBuddy 账号（影响不带账号前缀的模型调用）',
-        matchOnDescription: true,
-      });
-      if (!pick) return;
-      if (pick.isCurrent) {
-        vscode.window.showInformationMessage(`已经在用「${pick.label.replace(/^\$\([^)]+\)\s*/, '')}」`);
-        return;
-      }
-
-      try {
-        const r = await selectAccount(pick.id, pick.region);
-        cachedModels = null;
-        provider._onDidChange.fire();
-        output.appendLine(`已切换当前账号 → ${r?.current?.name || pick.id}`);
-        vscode.window.showInformationMessage(`WorkBuddy：已切换到「${r?.current?.name || pick.id}」`);
-        // 账号变了：状态栏跟踪的账号一起切过去，并绕过缓存拿新数字
-        await trackAccount(pick.id, { force: true, region: pick.region });
-      } catch (e) {
-        vscode.window.showErrorMessage('WorkBuddy：切换失败 — ' + (e?.message || e));
-      }
-    })
-  );
+  // ── 命令注册 ──────────────────────────────────────────────────────
+  // 命令实现都在 cmdXxx() 里（见上方「命令实现（与注册分离）」一节），
+  // 这里只做注册。错误处理由 registerCommand() 统一接管。
+  registerCommand(context, 'connect-workbuddy.refresh', '刷新模型', () => cmdRefreshModels(provider));
+  registerCommand(context, 'connect-workbuddy.checkin', '签到', () => cmdCheckin());
+  registerCommand(context, 'connect-workbuddy.showLogs', '显示日志', () => output.show());
+  registerCommand(context, 'connect-workbuddy.checkUpdates', '检查更新', () => cmdCheckUpdates());
+  registerCommand(context, 'connect-workbuddy.resetUpdateCheck', '重置更新检查计时', () =>
+    cmdResetUpdateCheck(context));
+  registerCommand(context, 'connect-workbuddy.showCredits', '打开钱包', () => showWallet(context));
+  registerCommand(context, 'connect-workbuddy.syncGroups', '同步模型分组', () =>
+    cmdSyncGroups(context, provider));
+  registerCommand(context, 'connect-workbuddy.login', '登录', () => cmdLogin(context, provider));
+  registerCommand(context, 'connect-workbuddy.switchAccount', '切换账号', () =>
+    cmdSwitchAccount(provider));
 
   log('已激活，vendor=' + VENDOR + '，代理=' + getProxyUrl());
   output.appendLine('WorkBuddy provider 已注册（vendor=' + VENDOR + '，代理=' + getProxyUrl() + '）');

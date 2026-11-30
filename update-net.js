@@ -22,6 +22,8 @@ const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const tls = require('node:tls');
+const fs = require('node:fs');
+const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
 // ── 代理地址解析 ─────────────────────────────────────────────────
@@ -148,6 +150,23 @@ function macSystemProxy() {
 
 /** Linux 桌面：GNOME 设置（gsettings）。非 GNOME / 无 DBus 时静默跳过 */
 function linuxSystemProxy() {
+  // 非 GNOME 桌面（KDE / XFCE / i3 / Sway…）没有 gsettings 这套 schema，
+  // 但 KDE 有它自己的配置文件。所以顺序是：环境变量 → KDE → GNOME。
+  //
+  // ① 环境变量（X11 时代传下来的约定，很多桌面和终端都会设）
+  const envProxy = normalizeProxyUrl(
+    process.env.https_proxy || process.env.HTTPS_PROXY
+    || process.env.http_proxy || process.env.HTTP_PROXY
+    || process.env.all_proxy || process.env.ALL_PROXY
+    || ''
+  );
+  if (envProxy) return envProxy;
+
+  // ② KDE（~/.config/kioslaverc，[Proxy Settings] 段）
+  const kde = readKdeProxy();
+  if (kde) return kde;
+
+  // ③ GNOME
   try {
     const mode = execFileSync('gsettings', ['get', 'org.gnome.system.proxy', 'mode'], {
       encoding: 'utf8',
@@ -168,6 +187,68 @@ function linuxSystemProxy() {
     const shost = read('org.gnome.system.proxy.socks', 'host');
     const sport = read('org.gnome.system.proxy.socks', 'port');
     if (shost && sport && sport !== '0') return normalizeProxyUrl(`socks5://${shost}:${sport}`);
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 读 KDE 的代理配置（`~/.config/kioslaverc`）。
+ *
+ * 格式是类 INI：
+ *     [Proxy Settings]
+ *     ProxyType=1                 // 0=无 1=手动 2=PAC 3=自动检测 4=按环境变量
+ *     httpProxy=http://127.0.0.1 7897
+ *     httpsProxy=http://127.0.0.1 7897
+ *     socksProxy=socks://127.0.0.1 7891
+ *
+ * ⚠️ 「主机 端口」之间是**空格**不是冒号，要转换。
+ * 读不到 / 不是手动模式 → 返回空，交给下一层。
+ */
+function readKdeProxy() {
+  try {
+    const home = process.env.HOME || '';
+    if (!home) return '';
+    const cfgHome = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+    const file = path.join(cfgHome, 'kioslaverc');
+    if (!fs.existsSync(file)) return '';
+
+    const text = fs.readFileSync(file, 'utf8');
+    // 只处理 [Proxy Settings] 段
+    const m = /\[Proxy Settings\]([\s\S]*?)(?:\n\[|$)/.exec(text);
+    if (!m) return '';
+    const seg = m[1];
+
+    const get = (key) => {
+      const r = new RegExp(`^\\s*${key}\\s*=\\s*(.+)$`, 'm').exec(seg);
+      return r ? r[1].trim() : '';
+    };
+
+    if (get('ProxyType') !== '1') return ''; // 1 = 手动
+
+    // "http://127.0.0.1 7897" → "http://127.0.0.1:7897"
+    const fix = (raw, defaultScheme) => {
+      if (!raw) return '';
+      const s = raw.trim();
+      // 已经是 host:port 或带端口的 URL
+      if (/^[a-z0-9+.-]+:\/\/[^:\s]+:\d+$/i.test(s)) return s;
+      const sp = /^(\S+)\s+(\d+)$/.exec(s);
+      if (sp) {
+        const hostPart = /^[a-z0-9+.-]+:\/\//i.test(sp[1]) ? sp[1] : `${defaultScheme}://${sp[1]}`;
+        return `${hostPart}:${sp[2]}`;
+      }
+      return s;
+    };
+
+    for (const [key, scheme] of [
+      ['httpsProxy', 'http'],
+      ['httpProxy', 'http'],
+      ['socksProxy', 'socks5'],
+    ]) {
+      const v = normalizeProxyUrl(fix(get(key), scheme));
+      if (v) return v;
+    }
     return '';
   } catch {
     return '';

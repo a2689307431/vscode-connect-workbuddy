@@ -98,6 +98,24 @@ jobs:
       - name: Release 静态解析（离线单测）
         run: node proxy/tests/release-parse.test.cjs
 
+      # 账号池净化 / 并发表 的自检（不联网、不碰真凭据）。
+      # 覆盖幽灵账号过滤、防误伤、刷新去重表的存在性。
+      - name: 代理内建自检
+        run: node proxy/workbuddy-proxy.mjs --selftest
+
+      # KDE 代理配置解析（Linux 非 GNOME 桌面）。
+      # 1.0.4 发现 update-net.js 漏了 fs/path 的 require，导致这条路径
+      # 静默失败（异常被 catch 吞掉）—— 这个测试就是为了守住它。
+      - name: KDE 代理解析（离线单测）
+        run: node proxy/tests/kde-proxy.test.cjs
+
+      # 真实加载一遍纯函数模块，抓「删了声明没删赋值」「忘了 require」这类
+      # node --check 查不出的问题（它们只在运行时爆 ReferenceError）。
+      - name: 模块可加载性
+        run: |
+          node -e "require('./update-net.js'); console.log('update-net.js OK')"
+          node -e "require('./release-parse.js'); console.log('release-parse.js OK')"
+
       # extension.js 依赖 vscode 模块，无法直接 require；
       # 用 esbuild 之外最轻的办法：只解析不执行（--check 已覆盖），
       # 这里额外确认 package.json 关键字段齐全。
