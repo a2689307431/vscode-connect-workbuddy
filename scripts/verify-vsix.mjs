@@ -45,8 +45,10 @@ const MUST_NOT_HAVE = [
   /^scripts\//,
   /^proxy\/tests\//,
   /(^|\/)\.git\//,
-  // 备份/临时文件（踩过：package.json.bak 被 vsce 打进了发布包）
+  // 备份/临时文件（踩过：package.json.bak 被 vsce 打进了发布包；
+  // 又踩过一次：HANDOFF.md.bak2 —— `\.bak$` 匹配不到 `.bak2`）
   /\.(bak|old|orig|rej|swp|tmp)$/,
+  /\.bak\d*$/,
   /\.bak-/,
 ];
 

@@ -823,8 +823,14 @@ function refreshCreditsStatus({ quiet = false, force = false } = {}) {
         setStatusBar('error', '$(warning) WorkBuddy 积分 ?', '没读到余额（点这里看详情）');
         return null;
       }
-      // 服务端认出的账号名以它为准（切账号后名字也会更新）
-      if (c.accountId) {
+      // 服务端认出的账号名以它为准（切账号后名字也会更新）。
+      //
+      // ⚠️ 但只有「我们明确指定了账号」时才接受这个纠正。
+      //    当 wantAccount 为 null（还没确定跟踪谁）时，代理会返回**它自己的默认账号**
+      //    —— 那不是用户的意图。早先无条件覆盖会把默认账号固化成 trackedAccountId，
+      //    导致「首次打开 / 代理刚重启」时状态栏和钱包都锁死在错误的账号上，
+      //    直到用户主动切一次模型才纠正。
+      if (wantAccount && c.accountId && c.accountId !== trackedAccountId) {
         trackedAccountId = c.accountId;
       }
       const low = c.total <= 0;
@@ -1058,15 +1064,35 @@ function pollSelectedModel(context) {
   const sigOf = (v) => (v ? `${v.accountId}|${v.model}` : '');
 
   // 找出这次真正变化的入口（可能有多个 key 同时被写，取第一个有内容的）
+  //
+  // ⚠️ 首次运行时 selectedModelPrev 是空 Map：panel 和 editor 两个 key 都会
+  //    「看起来刚变过」，而循环顺序是 panel → editor —— 后者会把 changed 覆盖成
+  //    editor 的账号。这正是「刚打开显示大王，发一条消息才变回初見」的原因：
+  //    用户在面板里选的是初見，但内联聊天里上次留的是大王。
+  //
+  //    两条修正：
+  //      ① 首次运行只建立基线，不触发任何跟随（返回）
+  //      ② 后续如果两个 key 同时变，按 SELECTED_MODEL_KEYS 的顺序优先（panel 优先），
+  //         不做「后者覆盖前者」
+  const isFirstRun = selectedModelPrev.size === 0;
+
   let changed = null;
-  for (const key of SELECTED_MODEL_KEYS) {
-    const prev = selectedModelPrev.get(key);
-    const cur = now.get(key);
-    if (sigOf(prev) !== sigOf(cur) && cur) changed = cur;
+  if (!isFirstRun) {
+    for (const key of SELECTED_MODEL_KEYS) {
+      const prev = selectedModelPrev.get(key);
+      const cur = now.get(key);
+      // 只认「真的变了」的那个；一旦定下就不让后面的 key 覆盖
+      if (!changed && sigOf(prev) !== sigOf(cur) && cur) changed = cur;
+    }
   }
   // 先把快照更新掉，避免下一轮重复判定
   selectedModelPrev = new Map();
   for (const key of SELECTED_MODEL_KEYS) selectedModelPrev.set(key, now.get(key));
+
+  if (isFirstRun) {
+    log('模型选择监听：建立首轮基线（不触发跟随）');
+    return;
+  }
 
   const sig = changed ? sigOf(changed) : '';
   if (sig === selectedModelSig) return;
@@ -1077,6 +1103,133 @@ function pollSelectedModel(context) {
   if (changed.accountId === trackedAccountId) return;
   log(`下拉框切到账号 ${changed.accountId}（${changed.label || '?'}）`);
   trackAccount(changed.accountId, { force: false }).catch(() => {});
+}
+
+/**
+ * 把「模型下拉框里选的模型」切换到另一个账号上。
+ *
+ * 场景：用户选了 A 账号的 deepseek，A 欠费，代理自动用 B 顶上并通知了用户。
+ * 此时如果只改状态栏，下拉框仍然显示「A 的 deepseek」—— 用户看到的和实际
+ * 在用的对不上，而且下一轮对话又要重走一次「A 失败 → 换 B」。
+ *
+ * 这里直接改 VS Code 全局状态（与用户手动在下拉框里选是同一套写入），
+ * 只换账号段，模型名保持不变。
+ *
+ * 失败不影响主流程（例如模型在 B 上没有、或 state.vscdb 不可写），
+ * 静默降级为「只提醒，不切换」。
+ */
+function followModelSelection(context, accountId, region = 'cn') {
+  try {
+    const db = globalStateDbPath(context);
+    const sqlite = loadSqlite();
+    if (!db || !sqlite) return false;
+
+    const acct = poolSnapshot.accounts.find((a) => a.id === accountId);
+    const acctName = acct?.name || '';
+
+    // ⚠️ 直接对**原库**改，不能「拷一份改完覆盖回去」——
+    //    state.vscdb 是 WAL 模式，VS Code 随时有 `-wal` / `-shm`；
+    //    整文件覆盖会丢掉 VS Code 尚未 checkpoint 的写入，
+    //    Windows 上还可能因为文件被独占而 EBUSY 直接失败。
+    //    走 SQLite 自己的事务，锁由它协调。
+    let conn = null;
+    let changedAny = false;
+    try {
+      conn = new sqlite.DatabaseSync(db);
+      // VS Code 正在写的时候等一会儿，别立刻抛 SQLITE_BUSY
+      try { conn.exec('PRAGMA busy_timeout = 2000'); } catch { /* 老版本不支持就算了 */ }
+
+      for (const key of SELECTED_MODEL_KEYS) {
+        let row;
+        try {
+          row = conn.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
+        } catch { continue; }
+        const raw = row?.value ? String(row.value).trim() : '';
+        const m = /@([0-9A-Za-z_-]{6,64})\|(.+)$/.exec(raw);
+        if (!m) continue;
+        const head = raw.slice(0, m.index);
+        const vendor = head.slice(0, head.indexOf('/') + 1); // 'workbuddy/'
+        if (!/^workbuddy\/$/.test(vendor)) continue; // 不是我们的模型
+        if (m[1] === accountId) continue; // 已经在这个账号上
+
+        const model = m[2].trim();
+        // 只换「账号名 + id」两段，vendor 前缀和模型名保持原样。
+        // 名字拿不到时（幽灵账号 / 快照没刷新）就省掉 ` · 名字` 段。
+        const next = `${vendor}WorkBuddy${acctName ? ` · ${acctName}` : ''}/@${accountId}|${model}`;
+        try {
+          conn.prepare('UPDATE ItemTable SET value = ? WHERE key = ?').run(next, key);
+          changedAny = true;
+          log(`下拉框已跟随换号：${key} → @${accountId}|${model}`);
+        } catch (e) {
+          log(`写入 ${key} 失败：` + (e?.message || e));
+        }
+      }
+    } finally {
+      try { conn?.close(); } catch { /* ignore */ }
+    }
+
+    // 让监听器把这次「我们自己的写入」当成已知状态，不要当成用户操作再跟一遍
+    if (changedAny) selectedModelStamp = '';
+    void region;
+    return changedAny;
+  } catch (e) {
+    log('跟随换号修改下拉框失败：' + (e?.message || e));
+    return false;
+  }
+}
+
+/**
+ * 从 state.vscdb 里同步读出「用户当前选中的模型」，并立刻设为跟踪目标。
+ *
+ * 为什么启动时必须先跑这一步：
+ *   首屏刷新积分时 `trackedAccountId` 还是 null，于是 `refreshCreditsStatus()` 会
+ *   问代理「当前是哪个账号」—— 代理答的是**桌面端选中的 / 列表第一个**，
+ *   而不是用户在模型下拉框里实际选的那个。结果就是「刚打开时余额显示的账号
+ *   和真正在用的账号对不上」，要等 `startSelectedModelWatch` 的轮询（0~1s 后）
+ *   才纠正。
+ *
+ * 这里在设置状态栏之前先读一次，把首屏就对齐。
+ * 读不到（旧版 VS Code / 没有 node:sqlite / 还没选过）就静默返回，行为与旧版一致。
+ *
+ * @returns {boolean} 是否成功确定了一个账号
+ */
+function seedTrackedAccountFromSelection(context) {
+  try {
+    const db = globalStateDbPath(context);
+    if (!db || !loadSqlite()) return false;
+
+    const map = readSelectedModels(context);
+    // 两个入口可能各不相同（面板 / 内联），优先面板那个
+    const order = ['panel', 'editor'];
+    let picked = null;
+    for (const name of order) {
+      for (const [key, v] of map) {
+        if (key.includes(name) && v) { picked = v; break; }
+      }
+      if (picked) break;
+    }
+    if (!picked) {
+      // 没按名字匹配到就取第一个有值的（键名将来变了也不至于失效）
+      picked = [...map.values()][0] || null;
+    }
+    if (!picked?.accountId) return false;
+
+    // 同步设置，不走 trackAccount（那个会触发 refreshCreditsStatus，
+    // 而我们就是想让它用这个账号去取）
+    trackedAccountId = picked.accountId;
+    // 区域也要跟上：账号可能在 global，用 cn 去查必然 404。
+    // 此时 poolSnapshot 已经就绪（调用点在 refreshPoolSnapshot 之后）。
+    const hit = poolSnapshot.accounts.find((a) => a.id === picked.accountId);
+    if (hit?.region) trackedRegion = normRegion(hit.region);
+    log(`启动时跟随下拉框选中账号：${picked.accountId}（${picked.label || '?'}，${trackedRegion}）`);
+
+    // 同时把监听器的基线对齐，避免它随后又把状态「改回」别的账号
+    selectedModelSig = `${picked.accountId}|${picked.model}`;
+    return true;
+  } catch (e) {
+    log('启动时读取选中模型失败：' + (e?.message || e));
+    return false;
+  }
 }
 
 function startSelectedModelWatch(context) {
@@ -1113,7 +1266,37 @@ function startSelectedModelWatch(context) {
   if (typeof selectedModelTimer.unref === 'function') selectedModelTimer.unref();
 
   context.subscriptions.push({ dispose: stop });
-  pollSelectedModel(context); // 先把启动时已有的选择读进来
+
+  // ⚠️ 先建立基线，再开轮询。
+  //
+  //    早先是「靠 pollSelectedModel 的第一次运行建立基线」，但它前面有个
+  //    `if (stamp === selectedModelStamp) return` —— 只要数据库在两次调用之间
+  //    没被改，基线就永远建立不起来，于是每次轮询都当成「首次运行」，
+  //    两个入口谁优先全靠运气。
+  //
+  //    现在显式建立：读一次当前值存进 selectedModelPrev 和 selectedModelSig。
+  //    这样后续的轮询只会对「真的被改过」的 key 做跟随。
+  try {
+    const init = readSelectedModels(context);
+    selectedModelPrev = new Map();
+    for (const key of SELECTED_MODEL_KEYS) selectedModelPrev.set(key, init.get(key) || null);
+
+    // 基线 sig 和 pollSelectedModel 里的 sigOf() 保持同一格式，
+    // 否则第一轮轮询会以为自己「发现了变化」而白跑一次。
+    // 取值用「当前跟踪的账号」+ 该入口记录的 model；两者都没有就留空。
+    let baseModel = '';
+    for (const [, v] of init) {
+      if (v && v.accountId === trackedAccountId) { baseModel = v.model || ''; break; }
+    }
+    selectedModelSig = trackedAccountId ? `${trackedAccountId}|${baseModel}` : '';
+    log(`模型选择监听：基线已建立（跟踪 ${trackedAccountId || '无'}）`);
+  } catch (e) {
+    log('建立模型选择基线失败：' + (e?.message || e));
+  }
+
+  selectedModelTimer = setInterval(() => pollSelectedModel(context), SELECTED_MODEL_POLL_MS);
+  if (typeof selectedModelTimer.unref === 'function') selectedModelTimer.unref();
+
   log('已开始监听模型下拉框的选择');
 }
 
@@ -1702,6 +1885,40 @@ function safeDecode(s) {
   }
 }
 
+/**
+ * 上游失败分类 → 给人看的中文原因。
+ *
+ * 为什么必须有：用户要能分清「这个账号积分用完了」和「这个账号被限制了」——
+ * 前者充值 / 等重置，后者可能得换号或联系客服，完全是两条路。
+ * 只说「暂时不可用，已自动切换」等于什么都没说。
+ *
+ * 与代理侧的 KIND_MESSAGE 保持一致（那边是内部日志口径，这里是给用户看的措辞）。
+ */
+const KIND_LABELS = {
+  hard_credit: '积分已用尽',
+  soft_rate: '请求太频繁，已限流',
+  account_restricted: '账号被限制',
+  session_dead: '登录已失效',
+  model_busy: '模型繁忙',
+  model_queue: '模型排队中',
+  channel_reject: '通道校验失败',
+  policy_reject: '内容被安全策略拒绝',
+  not_found: '模型不存在',
+  server: '上游服务异常',
+  client: '请求被上游拒绝',
+  no_cred: '没有可用凭据',
+  network: '网络异常',
+};
+
+function kindLabel(kind) {
+  if (!kind) return '';
+  if (KIND_LABELS[kind]) return KIND_LABELS[kind];
+  // 代理对没有分类的 HTTP 失败会写成 `http_429` 这种形式
+  const m = /^http_(\d{3})$/.exec(String(kind));
+  if (m) return `HTTP ${m[1]}`;
+  return String(kind);
+}
+
 // 换号提醒的去重状态：同一对「A → B」10 分钟内只弹一次。
 // 否则用户选中一个欠费账号后，每条消息都会弹一次警告。
 const FAILOVER_NOTICE_TTL_MS = 10 * 60_000;
@@ -2200,6 +2417,78 @@ async function fetchModels(force = false) {
 }
 
 /**
+ * 思考档位 → VS Code 模型配置面板的 schema。
+ *
+ * 背景：VS Code 1.150+ 在模型详情页支持渲染 `configurationSchema`（一个 JSON-Schema
+ * 子集），用户选的值会通过 `options.configuration.<key>` 回传给 provider。
+ * 参考实现：vizards.deepseek-v4-for-copilot 的 buildThinkingEffortSchema()。
+ *
+ * ⚠️ 这是**可选字段**，旧版 VS Code 直接忽略 —— 所以不需要 proposed API，
+ *    也不需要 `enabledApiProposals`。这也是「做好兼容」的做法：新版显示面板，
+ *    旧版退回默认档，行为不崩。
+ *
+ * 档位取值和上游 reasoning_effort 一一对应：
+ *   none  → 完全关闭思考（仅当模型 canDisableThinking 时才提供）
+ *   low / medium / high / xhigh / max → 直接透传
+ */
+const EFFORT_LABELS = {
+  none: { label: '停用', desc: '不产生思考内容，最省积分' },
+  low: { label: '轻量', desc: '少量思考，速度快、消耗低' },
+  medium: { label: '中等', desc: '平衡速度与深度' },
+  high: { label: '标准', desc: '推荐日常使用' },
+  xhigh: { label: '深度', desc: '更长的思考链，复杂问题更准' },
+  max: { label: '极高', desc: '最长的思考链，消耗积分最多' },
+};
+
+function buildThinkingSchema(model) {
+  const supported = Array.isArray(model.reasoning_effort_supported)
+    ? model.reasoning_effort_supported
+    : null;
+  if (!supported?.length) return undefined;
+
+  // canDisableThinking 为 true 时才提供「停用」
+  const efforts = [
+    ...(model.can_disable_thinking === true ? ['none'] : []),
+    ...supported,
+  ];
+  if (!efforts.length) return undefined;
+
+  const dflt = supported.includes(model.reasoning_effort_default)
+    ? model.reasoning_effort_default
+    : supported[0];
+
+  return {
+    properties: {
+      reasoningEffort: {
+        type: 'string',
+        title: '思考模式',
+        enum: efforts,
+        enumItemLabels: efforts.map((e) => EFFORT_LABELS[e]?.label || e),
+        enumDescriptions: efforts.map((e) => EFFORT_LABELS[e]?.desc || ''),
+        // 默认取「标准」(high)：这是上游各模型声明最多的 defaultEffort，
+        // 也是日常改代码够用的深度。想更省积分就在面板里选「停用」或「轻量」，
+        // 想要更深的推理就选「深度」/「极高」。
+        default: efforts.includes('high') ? 'high' : dflt,
+        group: 'navigation',
+      },
+    },
+  };
+}
+
+/**
+ * 从 options 里读用户选的思考档位。
+ *
+ * 三个来源按优先级：请求级 modelOptions → modelConfiguration → configuration。
+ * 都拿不到就返回 undefined（让代理用它的默认逻辑）。
+ */
+function readConfiguredEffort(options) {
+  const v = options?.modelOptions?.reasoningEffort
+    ?? options?.modelConfiguration?.reasoningEffort
+    ?? options?.configuration?.reasoningEffort;
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+/**
  * 思考内容的分批上报器。
  *
  * 为什么需要攒批：上游把 `reasoning_content` 拆成 1~4 字符的碎片（实测一次回答
@@ -2272,6 +2561,7 @@ function parseUpstreamError(txt) {
 
   const friendly = j?.error?.message;
   const detail = j?.error?.detail;
+  const tried = Array.isArray(j?.error?.tried) ? j.error.tried : null;
 
   // detail 可能是嵌套的 JSON 信封，取里面的 msg / displayMsg
   let extra = typeof detail === 'string' ? detail : '';
@@ -2282,13 +2572,28 @@ function parseUpstreamError(txt) {
     } catch { /* 不是 JSON，保持原样 */ }
   }
 
+  // 多账号全部失败：message 里已经带了逐账号原因（代理拼的），
+  // 这里再兜一层，防止 message 被截断时用户看不到关键信息。
+  let body;
   if (friendly) {
     // 两者内容重复时只留一份，否则拼起来啰嗦
-    return extra && !String(extra).includes(String(friendly))
+    body = extra && !String(extra).includes(String(friendly))
       ? `${friendly}：${String(extra).slice(0, 300)}`
       : String(friendly);
+  } else {
+    body = extra ? String(extra) : raw;
   }
-  return extra ? String(extra) : raw;
+
+  if (tried && tried.length > 1) {
+    const lines = tried
+      .map((t) => `  · ${t.name || t.id}：${kindLabel(t.kind)}`)
+      .join('\n');
+    // 逐账号明细如果已经在 message 里了就不重复贴
+    if (!body.includes('：') || !tried.every((t) => body.includes(t.name || ''))) {
+      body = `${body}\n各账号情况：\n${lines}`;
+    }
+  }
+  return body;
 }
 
 // ── 消息转换：VS Code → OpenAI ────────────────────────────────────
@@ -2672,6 +2977,12 @@ class WorkBuddyProvider {
       // 字段，用 base_id / id 兜底。分组里组名已标明账号，名字里不再重复。
       const clean = m.base_name || m.base_id || m.id;
       const name = wantAccount ? clean : `${clean} · ${m.account_name || ''}`.replace(/ · $/, '');
+      // 思考档位面板：只对「上游声明了 reasoning 能力」的模型出现。
+      // 旧版 VS Code 会忽略这个字段，行为退回默认档。
+      const thinkSchema = buildThinkingSchema(m);
+      const thinkHint = thinkSchema
+        ? `\n思考档位：${thinkSchema.properties.reasoningEffort.enum.length} 档可选`
+        : '';
       return {
         id: m.id,
         name,
@@ -2681,7 +2992,8 @@ class WorkBuddyProvider {
         tooltip:
           `${clean}\n${ctx} 上下文 / ${maxOut} 输出\nWorkBuddy 积分计费` +
           (m.account_name ? `\n账号：${m.account_name}${m.account_current ? '（桌面端当前选中）' : ''}` : '') +
-          (groupName ? `\n分组：${groupName}` : ''),
+          (groupName ? `\n分组：${groupName}` : '') +
+          thinkHint,
         maxInputTokens: ctx,
         maxOutputTokens: maxOut,
         isUserSelectable: true,
@@ -2689,6 +3001,8 @@ class WorkBuddyProvider {
           toolCalling: m.supports_tool_call !== false,
           imageInput: m.supports_images === true,
         },
+        // 可选字段：新版 VS Code 渲染成「思考模式」按钮组，旧版忽略
+        ...(thinkSchema ? { configurationSchema: thinkSchema } : {}),
       };
     });
   }
@@ -2709,6 +3023,22 @@ class WorkBuddyProvider {
     };
     if (tools) body.tools = tools;
     if (model.maxOutputTokens) body.max_tokens = Math.min(model.maxOutputTokens, 32000);
+
+    // 用户选的思考档位（模型详情页的「思考模式」按钮组）。
+    //
+    // ⚠️ 这是**省钱的主要开关**：上游默认档多为 high，思考 token 与正文一样计费。
+    //    'none' = 完全关闭思考 → 不传 reasoning_effort（代理会套默认档，
+    //    所以还需要一个显式标记让它跳过）。
+    //    没选过（undefined）就不传，保持旧行为。
+    const effort = readConfiguredEffort(options);
+    if (effort && effort !== 'none') {
+      body.reasoning_effort = effort;
+      log('思考档位：' + effort);
+    } else if (effort === 'none') {
+      // 用内部标记告诉代理「别套默认档」，代理会把它删掉再发上游
+      body.__disable_reasoning = true;
+      log('思考档位：停用');
+    }
 
     log('POST', url, 'model=' + model.id, 'tools=' + (tools?.length ?? 0));
 
@@ -2742,22 +3072,53 @@ class WorkBuddyProvider {
       }
 
       // 代理发现「本要用你选的账号，但它在冷却/不可用，自动换了一个」时，
-      // 会在这两个头里说明。必须告诉用户 —— 换号意味着消耗另一个账号的积分。
+      // 会在响应头里说明。必须告诉用户 —— 换号意味着消耗另一个账号的积分。
       //
       // ⚠️ 但必须去重：用户选中的账号一旦欠费/失效，后面每一轮对话都会被换号。
       //    不去重就是「每发一条消息弹一次警告」，几轮下来全是红条。
       //    同一个「A → B」组合 10 分钟内只提醒一次。
+      //
+      // ⚠️ 还有一件更隐蔽的事：状态栏和钱包必须**跟着换**。
+      //    他们跟的是 `trackedAccountId`（用户在下拉框里选的账号），
+      //    但这次请求实际是另一个账号在花钱。不改的话用户会看到
+      //    「提示说切到了 B，钱包还在显示 A 的余额」——两边对不上，比不提示更糟。
       const foFrom = res.headers.get('x-wb-failover-from');
       const foTo = res.headers.get('x-wb-failover-to');
       if (foFrom && foTo) {
         const from = safeDecode(foFrom);
         const to = safeDecode(foTo);
-        log(`[换号] ${from} → ${to}`);
+        const fromId = safeDecode(res.headers.get('x-wb-failover-from-id') || '');
+        const toId = safeDecode(res.headers.get('x-wb-failover-to-id') || '');
+        const foKind = safeDecode(res.headers.get('x-wb-failover-kind') || '');
+        const foRegion = res.headers.get('x-wb-failover-region') === 'global' ? 'global' : 'cn';
+        log(`[换号] ${from} → ${to}${foKind ? `（原因：${kindLabel(foKind)}）` : ''}`);
+
+        // 让状态栏 / 钱包跟踪到真正在用的账号（force：立刻重查余额）
+        if (toId) {
+          trackAccount(toId, { force: true, region: foRegion }).catch(() => {});
+          // 钱包快照也作废，下次点开会重新拉（否则还显示旧账号的高亮）
+          poolSnapshot = { ...poolSnapshot, at: 0 };
+          // 模型下拉框也跟过去 —— 否则它仍指着 A，下一轮又要重走一次
+          // 「A 失败 → 换 B」，而且用户看到的和实际在用的对不上。
+          // 只换账号段，模型名不变（这是用户选的东西，不能替他改）。
+          try {
+            if (followModelSelection(context, toId, foRegion)) {
+              // 我们自己写的库，别让监听器当成用户操作再跟一遍
+              trackedAccountId = toId;
+              trackedRegion = normRegion(foRegion);
+              selectedModelSig = '';
+            }
+          } catch { /* 改不动就只提醒，不影响本轮对话 */ }
+        }
+
         const pair = `${from}\u0000${to}`;
         if (pair !== lastFailoverNotice.pair || Date.now() - lastFailoverNotice.at > FAILOVER_NOTICE_TTL_MS) {
           lastFailoverNotice = { pair, at: Date.now() };
+          // 原因必须说清楚：用户要能分清「额度用尽」和「账号被封」
+          const why = foKind ? `（${kindLabel(foKind)}）` : '';
+          const hint = foKind && /credit/i.test(foKind) ? '\n充值时注意：切回来的账号可能已欠费。' : '';
           void vscode.window.showWarningMessage(
-            `WorkBuddy：「${from}」暂时不可用，已自动改用「${to}」继续（消耗的是后者的积分）`
+            `WorkBuddy：「${from}」暂时不可用${why}，已自动改用「${to}」继续（消耗的是后者的积分）${hint}`
           );
         }
       }
@@ -3656,6 +4017,11 @@ async function activate(context) {
       }
       // 账号池先读一遍：状态栏 tooltip 和默认区域都依赖它
       await refreshPoolSnapshot({ force: true });
+
+      // ⚠️ 必须在 refreshCreditsStatus 之前：首屏余额要显示「用户真正选中的账号」，
+      //    而不是代理侧那个默认账号。详见 seedTrackedAccountFromSelection()。
+      seedTrackedAccountFromSelection(context);
+
       await refreshCreditsStatus();
       // 自动签到默认关闭；开启后每天最多一次，不阻塞激活流程
       maybeAutoCheckin(context).catch((e) => output.appendLine('自动签到异常：' + (e?.message || e)));

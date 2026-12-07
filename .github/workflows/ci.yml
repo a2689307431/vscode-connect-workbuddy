@@ -109,6 +109,17 @@ jobs:
       - name: KDE 代理解析（离线单测）
         run: node proxy/tests/kde-proxy.test.cjs
 
+      # 思考档位：schema 构造 + 从 options 读用户选择的优先级。
+      # 这块直接决定「思考 token 花多少积分」，改坏了用户是花钱才发现的。
+      - name: 思考档位配置（离线单测）
+        run: node proxy/tests/thinking-schema.test.cjs
+
+      # 换号通知：代理塞进响应头/体，扩展再解出来。
+      # 中间任何一环改名或改格式都静默失效 ——
+      # 用户只会看到「暂时不可用」，分不清是限额还是封号。
+      - name: 换号原因上报（离线单测）
+        run: node proxy/tests/failover-report.test.cjs
+
       # 真实加载一遍纯函数模块，抓「删了声明没删赋值」「忘了 require」这类
       # node --check 查不出的问题（它们只在运行时爆 ReferenceError）。
       - name: 模块可加载性

@@ -21,4 +21,6 @@ _*
 
 # 内部开发笔记（含本机路径与账号信息，不进公开仓库）
 HANDOFF.md
+# 台账备份（HANDOFF.md.bak / .bak2 / .bak-日期 之类）
+HANDOFF.md.*
 proxy/PROXY.md

@@ -184,19 +184,6 @@ function resolveLibDir() {
     } catch { /* 没装 nvm，正常 */ }
   }
 
-  // ⑦ nvm 多版本：~/.nvm/versions/node/<ver>/lib/node_modules —— 取最新版本试一次
-  if (!isWin && home) {
-    try {
-      const nvmRoot = path.join(home, '.nvm', 'versions', 'node');
-      const vers = fs.readdirSync(nvmRoot).sort().reverse();
-      for (const v of vers.slice(0, 3)) {
-        candidates.push(
-          path.join(nvmRoot, v, 'lib', 'node_modules', 'dsh-connect-workbuddy', 'lib')
-        );
-      }
-    } catch { /* 没装 nvm，正常 */ }
-  }
-
   for (const dir of candidates) {
     try {
       if (!fs.existsSync(dir)) continue;
@@ -1106,6 +1093,26 @@ function isFailoverableKind(kind) {
 /** 这些分类说明「请求本身就不该被接受」，换账号只会把同样的内容再发一遍。 */
 const ABORT_KINDS = new Set(['policy_reject']);
 
+/**
+ * 全部账号都失败时，挑哪个原因当「主报错」。
+ *
+ * 排序依据是「用户该先处理哪个」：账号被封 / 登录失效是账号本身的问题，
+ * 限流只是等一会儿。取最小的那个当标题，其余放在逐账号明细里。
+ */
+function SEVERITY_RANK(kind) {
+  switch (kind) {
+    case 'account_restricted': return 0; // 账号被限制：最需要用户干预
+    case 'session_dead': return 1;       // 登录失效：重登即可
+    case 'hard_credit': return 2;        // 积分用尽：充值或换号
+    case 'policy_reject': return 3;      // 内容被拒：改内容
+    case 'channel_reject': return 4;
+    case 'soft_rate': return 5;          // 限流：等一会儿
+    case 'model_busy':
+    case 'model_queue': return 6;
+    default: return 7;
+  }
+}
+
 // 测试钩子：WB_TEST_COOLDOWN=<accountId>[,<accountId>] 启动时把这些账号直接标成
 // 「积分用尽」冷却。**只在排查时用** —— 无法稳定复现上游 429，靠它验证换号链路。
 // 不设置这个环境变量时代码路径完全不存在，对正常使用零影响。
@@ -1123,6 +1130,7 @@ if (process.env.WB_TEST_COOLDOWN) {
 //   这个测「先试了、运行时才失败 → 换号」（更常见，也更难自然复现）。
 // 同样是环境变量守卫，不设置就完全不存在。
 const testFailPlan = new Map(); // accountId → 剩余要失败几次
+const testFailKind = new Map(); // accountId → 要合成的 kind（默认 hard_credit）
 if (process.env.WB_TEST_FAIL) {
   for (const spec of process.env.WB_TEST_FAIL.split(',').map((s) => s.trim()).filter(Boolean)) {
     const [id, times] = spec.split(':');
@@ -1130,6 +1138,20 @@ if (process.env.WB_TEST_FAIL) {
     if (id) testFailPlan.set(id, Number.isFinite(n) && n > 0 ? Math.floor(n) : 1);
   }
   if (testFailPlan.size) log(`[测试钩子] 将强制失败的账号：${[...testFailPlan.keys()].join(', ')}`);
+}
+
+// 测试钩子：WB_TEST_FAIL_KINDS=<accountId>:<kind>[,...]
+//   指定某个账号失败时该报什么分类。默认 hard_credit，
+//   用来验证「积分用尽 / 账号被限制 / 登录失效」在界面上确实能区分开。
+if (process.env.WB_TEST_FAIL_KINDS) {
+  for (const spec of process.env.WB_TEST_FAIL_KINDS.split(',').map((s) => s.trim()).filter(Boolean)) {
+    const at = spec.lastIndexOf(':');
+    if (at <= 0) continue;
+    const id = spec.slice(0, at);
+    const kind = spec.slice(at + 1).trim();
+    if (id && kind) testFailKind.set(id, kind);
+  }
+  if (testFailKind.size) log(`[测试钩子] 失败分类：${[...testFailKind].map(([k, v]) => `${k}=${v}`).join(', ')}`);
 }
 
 /** 消耗一次「强制失败」额度；返回 true 表示这次请求应该被合成失败。 */
@@ -1144,7 +1166,18 @@ function consumeTestFail(accountId) {
 
 /** 造一个假的失败响应，形状和 fetchChat 返回的一致（带 wbKind）。 */
 function synthFailure(kind) {
-  const status = kind === 'hard_credit' ? 402 : kind === 'soft_rate' ? 429 : 500;
+  // 每类失败用最接近真实情况的 HTTP 状态码，免得扩展侧的分支判断走错路。
+  const STATUS_OF = {
+    hard_credit: 402,
+    soft_rate: 429,
+    session_dead: 401,
+    account_restricted: 403,
+    policy_reject: 400,
+    channel_reject: 403,
+    model_busy: 503,
+    model_queue: 503,
+  };
+  const status = STATUS_OF[kind] || 500;
   const res = new Response(
     JSON.stringify({ error: { message: `[test-hook] synthetic ${kind}` } }),
     { status, headers: { 'content-type': 'application/json; charset=utf-8' } }
@@ -1398,12 +1431,21 @@ function send(res, code, obj, extraHeaders = null) {
 }
 
 /** 把「换号」事实变成响应头（没有换号就返回空对象）。 */
-function failoverHeaders(up) {  const fo = readFailover(up);
+function failoverHeaders(up) {
+  const fo = readFailover(up);
   if (!fo) return {};
-  return {
+  const h = {
     'x-wb-failover-from': encodeURIComponent(fo.fromName || fo.fromId || ''),
     'x-wb-failover-to': encodeURIComponent(fo.toName || fo.toId || ''),
   };
+  // 扩展侧要靠 id 把状态栏/钱包切到实际在用的账号（名字只是给人看的）
+  if (fo.fromId) h['x-wb-failover-from-id'] = encodeURIComponent(fo.fromId);
+  if (fo.toId) h['x-wb-failover-to-id'] = encodeURIComponent(fo.toId);
+  // 失败分类（hard_credit / soft_rate / account_restricted …）。
+  // 用户要能分清「积分用尽」和「账号被封」—— 只说「已自动切换」等于没说。
+  if (fo.kind) h['x-wb-failover-kind'] = encodeURIComponent(fo.kind);
+  if (fo.region) h['x-wb-failover-region'] = fo.region === 'global' ? 'global' : 'cn';
+  return h;
 }
 
 function readBody(req) {
@@ -1748,7 +1790,7 @@ function catalogHeaders(cred) {
   };
 }
 
-async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
+async function callUpstream(bodyObj, region = 'cn', retryOn401 = true, opts = {}) {
   // ① 模型名纠偏（别名 / 模糊匹配），避免上游 11102
   // ① 先剥掉账号前缀（@<accountId>|<model>），再做模型名纠偏
   const mapped = { ...bodyObj };
@@ -1773,13 +1815,21 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
   //      effort=max     → reasoning 2213 / content 570
   //    照抄 dsh-connect-workbuddy 的 workBuddyThinkingLevelMap()：档位取上游目录里
   //    该模型声明的 reasoning.supportedEfforts，默认用 reasoning.defaultEffort。
-  if (mapped.reasoning_effort === undefined) {
+  //
+  // ⚠️ 但思考 token **和正文一样计费**。用户显式选了「停用」时（opts.disableReasoning），
+  //    绝不能套默认档 —— 那会让「我明明关了思考」变成「每个请求多烧 1500+ token」。
+  if (opts.disableReasoning) {
+    delete mapped.reasoning_effort;
+    log('思考档位：用户选择停用，跳过默认档');
+  } else if (mapped.reasoning_effort === undefined) {
     const info = modelState[region]?.catalog?.find?.((m) => m.id === mapped.model);
     const efforts = info?.reasoning?.supportedEfforts;
     const dflt = info?.reasoning?.defaultEffort;
     if (Array.isArray(efforts) && efforts.length && typeof dflt === 'string' && efforts.includes(dflt)) {
       mapped.reasoning_effort = dflt;
     }
+  } else {
+    log(`思考档位：用户指定 ${mapped.reasoning_effort}`);
   }
 
   // ③ 照抄插件的 prepareChatBody：反通道指纹 + 强制流式 + tool_choice 展平
@@ -1808,7 +1858,7 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
       log('401 → 强制刷新 token 后重试');
       cache[region] = null;
       await getCred(region, true);
-      return callUpstream(bodyObj, region, false);
+      return callUpstream(bodyObj, region, false, opts);
     }
     return res;
   }
@@ -1852,9 +1902,17 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
   const n = targets.length;
   let lastRes = null;
   let lastErr = null;
+  // 每个账号试过之后是什么结局。全部失败时要把这些告诉用户 ——
+  // 「积分用尽」和「账号被限制」是两件完全不同的事，不能只报一个笼统的 500。
+  const tried = [];
+  // 用户明确指定的那个账号的失败响应。全部账号都失败时优先返回它：
+  // 用户选的是 A，给他看 B 的报错会让人以为是别的问题。
+  let primaryRes = null;
 
   for (let i = 0; i < n; i++) {
     const acct = targets[i];
+    const row = { id: acct.id, name: acct.accountName || acct.id, kind: '', status: 0 };
+    tried.push(row);
     // 本账号最后一次响应（和跨账号的 lastRes 分开，避免 A 的失败类型被算到 B 头上）
     let acctRes = null;
 
@@ -1863,10 +1921,12 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
       cred = await credForAccount(acct.id, region);
     } catch (e) {
       lastErr = e;
+      row.kind = 'no_cred';
       continue;
     }
     if (!cred) {
       if (n > 1) log(`账号「${acct.accountName}」没有可用凭据，跳过`);
+      row.kind = 'no_cred';
       continue;
     }
 
@@ -1878,7 +1938,7 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
       let res;
       try {
         res = consumeTestFail(acct.id)
-          ? synthFailure('hard_credit')
+          ? synthFailure(testFailKind.get(acct.id) || 'hard_credit')
           : await fetchChat(cred, bodyForAttempt);
       } catch (e) {
         lastErr = e;
@@ -1887,6 +1947,8 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
 
       if (res.ok) {
         p.lastUsed = acct.id;
+        row.kind = 'ok';
+        row.status = res.status;
         // 成功了：清掉这个账号可能残留的冷却状态，
         // 否则「限流 1 分钟」到期前如果它自己恢复了，会被无谓地排到队尾。
         clearCooldown(region, acct.id);
@@ -1899,6 +1961,10 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
             fromName: primary.accountName,
             toId: acct.id,
             toName: acct.accountName,
+            // 换号的**原因**（来自用户指定账号的那次失败）。
+            // 没有它，用户只知道「换了」，不知道是额度用完了还是账号出事了。
+            kind: primaryRes?.wbKind || '',
+            region,
           });
         }
         return res;
@@ -1939,6 +2005,11 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
 
     // 这个账号彻底不可用了 —— 记一次冷却（只对「换号能解决」的类型生效），
     // 下次请求就会优先用别的账号，不用再白花一次往返。
+    row.kind = acctRes?.wbKind || (acctRes ? `http_${acctRes.status}` : (lastErr ? 'network' : 'unknown'));
+    row.status = acctRes?.status ?? 0;
+    // 记下「用户指定的那个账号」为什么失败 —— 换号通知要靠它说明原因
+    if (primary && acct.id === primary.id && acctRes) primaryRes = acctRes;
+
     if (acctRes && isFailoverableKind(acctRes.wbKind)) {
       markCooldown(region, acct.id, acctRes.wbKind);
     }
@@ -1951,6 +2022,39 @@ async function callUpstream(bodyObj, region = 'cn', retryOn401 = true) {
     if (n > 1) log(`账号「${acct.accountName}」不可用（HTTP ${acctRes?.status ?? lastRes?.status}），换下一个`);
   }
 
+  // ── 全部账号都失败 ────────────────────────────────────────────────
+  // 优先把「用户选的那个账号」的失败返回去：他选了 A，给他看 B 的报错会误导。
+  // 顺便在响应体里列出每个账号的结局，扩展侧会拼成「积分用尽 / 账号被限制」。
+  const summary = tried
+    .filter((t) => t.kind && t.kind !== 'ok')
+    .map((t) => ({ id: t.id, name: t.name, kind: t.kind, status: t.status }));
+  if (summary.length) {
+    const victim = primaryRes || lastRes;
+    if (victim) {
+      // ⚠️ 只挂自定义属性（wbKind / wbTried）。
+      //    Response 的 status 是**只读 getter**，赋值在 ESM 严格模式下直接抛
+      //    TypeError —— 一旦抛在这里，后面的 wbTried 就挂不上了，
+      //    用户又变回「只看到一句笼统错误」。状态码的 401 映射在外层发响应时做。
+      //
+      // 多账号全挂时，顶部的 kind 只代表「最后试的那个」，直接拿它当报错原因会误导
+      // （用户选的是 A，却看到 C 的 429）。所以按「用户该先处理哪个」挑一个当标题，
+      // 其余全部放在逐账号明细里。
+      const lead = primaryRes
+        ? summary.find((t) => t.id === primary?.id)
+        : summary.slice().sort((a, b) => SEVERITY_RANK(a.kind) - SEVERITY_RANK(b.kind))[0];
+      try {
+        // 用独立的 wbLeadKind，不改 wbKind。
+        // 改 wbKind 会让「账号被限制 + HTTP 429」这种文案和状态码对不上；
+        // 而且 wbKind 还代表「最后试的那个账号」，留着它对排查有用。
+        if (lead?.kind) victim.wbLeadKind = lead.kind;
+      } catch { /* ignore */ }
+      try {
+        victim.wbTried = summary;
+      } catch { /* 挂不上就退化成原来的报错 */ }
+    }
+    log('全部账号失败：' + summary.map((t) => `${t.name}=${t.kind}`).join(', '));
+  }
+  if (primaryRes) return primaryRes;
   if (lastRes) return lastRes;
   throw lastErr || new Error('所有 WorkBuddy 账号都不可用');
 }
@@ -2478,21 +2582,54 @@ const server = http.createServer(async (req, res) => {
       const wantStream = body.stream === true;
       const region = body.__region === 'global' ? 'global' : 'cn';
       delete body.__region;
+      // 扩展侧「思考模式 = 停用」时带这个内部标记，意思是「别套默认档」。
+      // 必须在这里删掉，绝不能发给上游（那是未知字段，可能触发 11128）。
+      const disableReasoning = body.__disable_reasoning === true;
+      delete body.__disable_reasoning;
+
+      // ── 请求画像（诊断「积分消耗变快」用）──────────────────────────────
+      // 不改变任何行为，只把「这次到底发了多少东西」记下来。
+      // 积分按 token 计费，而 client 侧看不到真实 token 数 —— 只能在这里观测：
+      //   · msg     消息条数（agent 模式会随工具轮次增长）
+      //   · chars   messages 的 JSON 字符数（≈ prompt token × 3~4）
+      //   · tools   工具定义数量（每轮都重发，是隐形大头）
+      //   · maxOut  max_tokens 上限（输出 token 按这个天花板计费的风险）
+      try {
+        const msgs = Array.isArray(body.messages) ? body.messages : [];
+        const msgChars = JSON.stringify(msgs).length;
+        const toolChars = body.tools ? JSON.stringify(body.tools).length : 0;
+        const hasReasoning = msgs.some((m) => typeof m.content === 'string' && m.content.includes('reasoning'));
+        log(
+          `请求画像 model=${body.model} msg=${msgs.length} ` +
+          `chars=${msgChars} tools=${body.tools?.length ?? 0}(${toolChars}字符) ` +
+          `maxOut=${body.max_tokens ?? '(未设)'} stream=${wantStream}` +
+          (hasReasoning ? ' [正文含reasoning字样]' : '')
+        );
+      } catch { /* 诊断失败不影响请求 */ }
 
       const t0 = Date.now();
-      const up = await callUpstream(body, region);
+      const up = await callUpstream(body, region, true, { disableReasoning });
       if (!up.ok) {
         const txt = await up.text();
-        const kind = up.wbKind || '';
+        // 多账号全挂时 wbLeadKind 是「用户该先处理哪个」的那个原因；
+        // 单账号 / 没汇总时它就是 wbKind。
+        const kind = up.wbLeadKind || up.wbKind || '';
         const friendly = KIND_MESSAGE[kind];
         // 分类为「凭据已死」时统一报 401，扩展那边才会给出「重新登录」的指引
         const status = DEAD_KINDS.has(kind) ? 401 : up.status;
         log(`✗ 上游 ${up.status}${kind ? ` [${kind}]` : ''} ${((Date.now() - t0) / 1000).toFixed(1)}s — ${txt.slice(0, 200)}`);
+        // 多账号全挂时，把每个账号的结局一并带出去 ——
+        // 「积分用尽」和「账号被限制」修法完全不同，不能只报一句笼统的失败。
+        const tried = Array.isArray(up.wbTried) && up.wbTried.length ? up.wbTried : null;
+        const tailMsg = tried && tried.length > 1
+          ? '\n' + tried.map((t) => `${t.name}：${KIND_MESSAGE[t.kind] || t.kind}`).join('；')
+          : '';
         return send(res, status, {
           error: {
-            message: friendly ? `${friendly}（HTTP ${up.status}）` : `WorkBuddy upstream ${up.status}`,
+            message: (friendly ? `${friendly}（HTTP ${up.status}）` : `WorkBuddy upstream ${up.status}`) + tailMsg,
             type: kind || 'upstream_error',
             detail: txt.slice(0, 2000),
+            ...(tried ? { tried } : {}),
           },
         });
       }
@@ -2513,18 +2650,41 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         const reader = up.body.getReader();
         let n = 0;
+        // 从流里抠出 usage（上游在最后一个 chunk 里给，需要 stream_options.include_usage）
+        let usage = null;
+        let tail = '';
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
-            res.write(Buffer.from(value));
+            const buf = Buffer.from(value);
+            res.write(buf);
             n++;
+            // 只保留尾部一小段用于找 usage，避免把整个流缓存下来
+            tail += buf.toString('utf8');
+            if (tail.length > 8192) tail = tail.slice(-8192);
+            const m = /"usage"\s*:\s*(\{[^}]*\})/.exec(tail);
+            if (m) {
+              try { usage = JSON.parse(m[1]); } catch { /* 跨 chunk 截断，等下一段 */ }
+            }
           }
         } catch (e) {
           log('流中断：', whyFetchFailed(e));
         }
         res.end();
-        log(`✓ 流式 ${body.model} ${n} chunk ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+        const secs = ((Date.now() - t0) / 1000).toFixed(1);
+        if (usage) {
+          log(
+            `✓ 流式 ${body.model} ${n} chunk ${secs}s — ` +
+            `prompt=${usage.prompt_tokens ?? '?'} completion=${usage.completion_tokens ?? '?'} ` +
+            `total=${usage.total_tokens ?? '?'}` +
+            (usage.prompt_tokens_details?.cached_tokens != null
+              ? ` cached=${usage.prompt_tokens_details.cached_tokens}`
+              : '')
+          );
+        } else {
+          log(`✓ 流式 ${body.model} ${n} chunk ${secs}s — (上游未返回 usage)`);
+        }
         return;
       }
 
