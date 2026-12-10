@@ -4,6 +4,8 @@
 HANDOFF.md
 proxy/PROXY.md
 .gitignore
+# CONTRIBUTING.md 也不进包（只有想改代码的人才需要，README 里有 GitHub 链接）
+CONTRIBUTING.md
 
 # 测试与临时脚本
 proxy/tests/**

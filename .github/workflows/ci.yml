@@ -120,6 +120,30 @@ jobs:
       - name: 换号原因上报（离线单测）
         run: node proxy/tests/failover-report.test.cjs
 
+      # 积分倍率：直接关系到用户花多少钱。
+      # 显示一个错的倍率比不显示更糟（用户会据此选模型），
+      # 所以「解析不出来就返回 undefined」这条必须守住。
+      - name: 积分倍率解析（离线单测）
+        run: node proxy/tests/credit-multiplier.test.cjs
+
+      # 思考流上报：决定用户能不能看到完整思考过程。
+      # 1.0.5 攒批把 2001 个 delta 压成 99 块，用户反馈「感觉没全部呈现出来」。
+      # 现在要求「上报次数 == 非空白 delta 数」，一个都不能少。
+      - name: 思考流上报（离线单测）
+        run: node proxy/tests/thinking-stream.test.cjs
+
+      # 消息转换：历史思考回填（reasoning_content）+ 工具调用 + system 角色。
+      # 不回填历史思考会让模型看不到自己上一轮怎么想的，思考语言会漂移
+      # （实测中文占比 6% → 19%）。
+      - name: 消息转换（离线单测）
+        run: node proxy/tests/message-convert.test.cjs
+
+      # Token 估算：直接驱动「上下文占用」进度条。
+      # ThinkingPart 曾被序列化兜底算成 5 倍虚高（3 vs 15），
+      # 会让用户以为还有空间结果突然爆上下文。
+      - name: Token 估算（离线单测）
+        run: node proxy/tests/token-estimate.test.cjs
+
       # 真实加载一遍纯函数模块，抓「删了声明没删赋值」「忘了 require」这类
       # node --check 查不出的问题（它们只在运行时爆 ReferenceError）。
       - name: 模块可加载性

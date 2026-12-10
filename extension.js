@@ -1814,7 +1814,7 @@ async function cmdSwitchAccount(provider) {
   }
   if (!info.length) {
     vscode.window.showWarningMessage(
-      'WorkBuddy：没找到账号。请先安装并登录 WorkBuddy 桌面客户端。'
+      'WorkBuddy：还没登录任何账号。执行「WorkBuddy: 登录账号」即可（无需桌面客户端）。'
     );
     return;
   }
@@ -2074,6 +2074,7 @@ async function walletOverview(accounts, checkinMap) {
   items.push({ label: '操作', kind: SEP });
   items.push({ label: '$(refresh) 刷新全部余额', got: 'refresh' });
   items.push({ label: '$(check-all) 一键签到（全部账号）', got: 'checkin' });
+  items.push({ label: '$(graph) 模型积分倍率一览', got: 'rates' });
   items.push({ label: '$(sync) 同步模型分组', got: 'groups' });
   items.push({ label: '$(add) 登录新账号', got: 'login' });
   items.push({
@@ -2090,6 +2091,103 @@ async function walletOverview(accounts, checkinMap) {
     matchOnDescription: true,
     // 不设 ignoreFocusOut：默认行为就是「点到列表外任何地方就关闭」。
     // 设 true 会让列表失焦后粘住不走，只能按 Esc —— 顶在最前面非常难受。
+  });
+}
+
+/**
+ * 模型积分倍率一览（钱包 → 操作 → 模型积分倍率一览）。
+ *
+ * 为什么放在钱包里：倍率决定「同样的对话花多少积分」，和余额是同一件事的
+ * 两面。用户看到余额掉得快时，最该看的下一屏就是这里。
+ *
+ * 只读展示，不改任何东西。按倍率升序排 —— 最便宜的排最前面。
+ */
+async function showModelRates() {
+  let models = [];
+  try {
+    models = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Window, title: 'WorkBuddy 读取模型倍率…' },
+      // 用缓存版即可：倍率变化很慢（上游按天调），不值得为它强制拉一次
+      () => fetchModels(),
+    );
+  } catch (e) {
+    vscode.window.showErrorMessage('WorkBuddy：读取模型列表失败 — ' + (e?.message || e));
+    return;
+  }
+
+  // 同一模型可能在多个账号下重复出现；倍率是模型属性，去重
+  const byId = new Map();
+  for (const m of Array.isArray(models) ? models : []) {
+    if (m?.is_media) continue;
+    const id = String(m.base_id || m.id || '').replace(/^@[^|]+\|/, '');
+    if (!id || byId.has(id)) continue;
+    byId.set(id, m);
+  }
+  const list = [...byId.values()];
+
+  // 有倍率的排前面（升序），没倍率的垫底并注明
+  const withRate = list.filter((m) => typeof m.credit_multiplier === 'number');
+  const noRate = list.filter((m) => typeof m.credit_multiplier !== 'number');
+  withRate.sort((a, b) => a.credit_multiplier - b.credit_multiplier);
+
+  if (!withRate.length) {
+    vscode.window.showInformationMessage(
+      'WorkBuddy：没有读到模型倍率。代理可能需要重启（旧版代理没有这个字段）。'
+    );
+    return;
+  }
+
+  const items = [];
+  items.push({
+    label: '倍率越低越省积分',
+    kind: SEP,
+  });
+
+  const fmt = (mult) => (mult === 0 ? '免费' : `×${mult}`);
+
+  // 最便宜的标出来，方便一眼找到
+  const cheapest = withRate[0]?.credit_multiplier;
+  const priciest = withRate[withRate.length - 1]?.credit_multiplier;
+
+  for (const m of withRate) {
+    const mult = m.credit_multiplier;
+    const promo = m.promotion;
+    const detailBits = [];
+    if (typeof m.context_length === 'number' && m.context_length > 0) {
+      detailBits.push(`${Math.round(m.context_length / 1000)}k 上下文`);
+    }
+    if (m.credits) detailBits.push(`上游原值 ${String(m.credits).trim()}`);
+    if (m.supports_reasoning) detailBits.push('支持思考');
+
+    let star = '';
+    if (mult === cheapest) star = '$(star-full) ';
+    items.push({
+      label: `${star}$(symbol-numeric) ${fmt(mult)}  ${m.name || m.id}`,
+      description: promo
+        ? `${promo.label} → 实付 ${m.effective_credit_multiplier_label || fmt(promo.multiplier)}`
+        : (mult === priciest && priciest !== cheapest ? '最贵' : ''),
+      detail: detailBits.length ? detailBits.join(' · ') : undefined,
+    });
+  }
+
+  if (noRate.length) {
+    items.push({ label: '未标注倍率（上游没给）', kind: SEP });
+    for (const m of noRate) {
+      items.push({
+        label: '$(question) ' + (m.name || m.id),
+        description: '倍率未知',
+      });
+    }
+  }
+
+  const span = cheapest === priciest
+    ? fmt(cheapest)
+    : `最低 ${fmt(cheapest)} · 最高 ${fmt(priciest)}（相差 ${(priciest / (cheapest || 0.01)).toFixed(1)} 倍）`;
+
+  await vscode.window.showQuickPick(items, {
+    title: `WorkBuddy 模型积分倍率 · ${withRate.length} 个模型`,
+    placeHolder: span,
+    matchOnDescription: true,
   });
 }
 
@@ -2279,6 +2377,10 @@ async function showWallet(context) {
       case 'checkin':
         await vscode.commands.executeCommand('connect-workbuddy.checkin');
         needCheckin = true;
+        break;
+      case 'rates':
+        // 看完倍率回到钱包总览（不清 needCheckin，签到状态还有效）
+        await showModelRates();
         break;
       case 'groups':
         await vscode.commands.executeCommand('connect-workbuddy.syncGroups');
@@ -2488,53 +2590,126 @@ function readConfiguredEffort(options) {
   return typeof v === 'string' && v.trim() ? v.trim() : undefined;
 }
 
+// ── 积分倍率（模型下拉框里显示）──────────────────────────────────────
+// 上游给每个模型一个倍率，形如 `"x0.11 credits"`。代理已解析成
+// `credit_multiplier`（数字，0 = 免费）和 `credit_multiplier_label`（"×0.11"）。
+//
+// 为什么值得显示：同一次对话，kimi-k3-1（×1.62）花的是
+// deepseek-v4.1-flash（×0.11）的约 15 倍，hy4flash-free（×0.00）完全免费。
+// 用户不看到这个数字，就只能靠「积分好像掉得快」来猜。
+//
+// 代理是旧版（没有这个字段）时返回空串，行为与以前一致。
+function modelMultiplierLabel(m) {
+  // 促销生效时显示折后价（"限时免费"，就是 ×0.00）
+  const eff = m?.effective_credit_multiplier_label;
+  if (typeof eff === 'string' && eff) {
+    return m?.promotion?.label ? `${eff}（${m.promotion.label}）` : eff;
+  }
+  const label = m?.credit_multiplier_label;
+  if (typeof label === 'string' && label) return label;
+  // 老代理 / 上游没给倍率
+  return '';
+}
+
+/** tooltip 里的倍率说明（多行）。没有倍率信息就返回空串。 */
+function modelRateHint(m) {
+  const lines = [];
+  const mult = m?.credit_multiplier;
+  if (typeof mult === 'number' && Number.isFinite(mult)) {
+    lines.push(mult === 0
+      ? '积分倍率：免费（不消耗积分）'
+      : `积分倍率：×${mult}（同一次对话消耗的积分是 ×1.00 模型的 ${mult} 倍）`);
+    if (typeof m.credits === 'string' && m.credits.trim()) {
+      lines.push(`上游原值：${m.credits.trim()}`);
+    }
+  }
+  const promo = m?.promotion;
+  if (promo && typeof promo === 'object') {
+    const until = promo.until ? fmtDay(promo.until) : '';
+    const effLabel = m?.effective_credit_multiplier_label || '';
+    lines.push(
+      `促销：${promo.label || '进行中'}${effLabel ? ` → 实付 ${effLabel}` : ''}`
+      + (until ? `（${until} 结束）` : '')
+    );
+    if (promo.text) lines.push(`　　${promo.text}`);
+  }
+  return lines.length ? '\n' + lines.join('\n') : '';
+}
+
 /**
- * 思考内容的分批上报器。
+ * 思考内容的上报器。
  *
- * 为什么需要攒批：上游把 `reasoning_content` 拆成 1~4 字符的碎片（实测一次回答
- * 121 个 delta），逐条上报会让 Copilot Chat 渲染成一长串「Thought for 1s」。
- * 攒够 THINK_FLUSH_CHARS 再上报，一轮连续思考共用一个 runId，界面才是一整块。
+ * ⚠️ **1.0.6 起改成「逐 delta 直接上报」，不再攒批。**
  *
- * 权衡：攒批会让思考显示略滞后（80 字符 ≈ 20~40 字）。调小 → 更实时但 part 更多；
- * 调大 → part 更少但更迟钝。80 是实测既连续又够及时的值。
+ * 为什么改（2026-12-11 实测 + 对照 vizards.deepseek-v4-for-copilot 0.9.6）：
+ *   之前攒到 80 字符才发一次，一个回答的 2001 个 reasoning delta 被压成
+ *   **99 个 part**（high 档更夸张：1205 → 29，压缩 42 倍）。用户的原话是
+ *   「思考块特别少，感觉并没有给我全部呈现出来」—— 这是对的，不是错觉。
  *
- * ⚠️ 必须过滤纯空白（2026-11-06 从 chatSessions/*.jsonl 取证）：WorkBuddy 大多数
- * 模型的 reasoning_content 只返回空格和换行，真正的思考（如果有）混在 content 里。
+ *   真正的内容一个字符都没丢（8102 字符全在），只是被聚合成了大块，
+ *   所以看起来「不连贯 / 像被截断」。参考插件的 handleThinking() 是这样的：
+ *
+ *       function handleThinking(text, state, progress) {
+ *         state.accumulatedReasoning += text;
+ *         state.reasoningRunId ??= randomUUID();     // 连续思考共用一个 id
+ *         progress.report(new LanguageModelThinkingPart(text, state.reasoningRunId));
+ *       }
+ *
+ *   它**不攒批**，每个 delta 直接上报，所以界面上是一长串连续的思考，
+ *   实时性也更好（不用等攒够 80 字符）。我们照做。
+ *
+ *   性能上是安全的：正文本来就逐 delta 上报（实测一次回答 1861 个），
+ *   多加 2001 个 thinking part 是同量级，参考插件也这么干且用户反馈更流畅。
+ *
+ * runId 的三条规则（与参考实现一致，缺一条界面就会碎成「Thought for 1s」）：
+ *   ① 连续思考的所有 part 共用同一个 id（`??=` 只在为空时生成）
+ *   ② 出现正文 / 工具调用 / usage 时清空 → 下一段思考才另起一块
+ *   ③ 纯空白的 delta 丢掉（上游噪音，见下）
+ *
+ * ⚠️ 必须过滤纯空白（2026-11-06 从 chatSessions/*.jsonl 取证）：WorkBuddy 部分
+ * 模型的 reasoning_content 只返回空格和换行，真正的思考混在 content 里。
  * 不过滤的话每个工具调用前都会多出一个「内容只有一个空格」的思考块，全是噪音。
- * ⚠️ 也不能逐块 trim —— `"the " + "cat"` 会粘成 `"thecat"`，只在整段判断时看空白。
+ * ⚠️ 也不能对内容 trim —— `"the " + "cat"` 会粘成 `"thecat"`，只判断「整段是否全空白」。
  *
  * @param {vscode.ChatResponseStream} progress 上报目标
  * @returns {{feedThinking(chunk:string):void, endThinkingRun():void, taken():boolean}}
  */
 function createThinkingReporter(progress) {
-  const THINK_FLUSH_CHARS = 80;
   let runId;
-  let buf = '';
-
-  const flush = () => {
-    if (!buf.trim()) {
-      buf = '';
-      return;
-    }
-    runId ??= crypto.randomUUID();
-    reportThinking(progress, buf, runId);
-    buf = '';
-  };
+  let sawAny = false;
+  // 暂存「纯空白 delta」。不能直接丢 —— 思考文本里的段落换行全靠它，
+  // 丢了会让大段思考粘成一坨。也不能直接发 —— 有些模型的 reasoning_content
+  // 整段只有空格，直接发就多出一个空思考块。
+  // 折中：先存着，等真内容来了再一起发；整轮都是空白就随 runId 一起丢掉。
+  let pendingWs = '';
 
   return {
-    /** 收到一段新的 reasoning_content。 */
+    /** 收到一段新的 reasoning_content —— 立刻上报，不攒批。 */
     feedThinking(chunk) {
-      buf += chunk;
-      if (buf.length >= THINK_FLUSH_CHARS) flush();
+      if (!chunk) return;
+      if (!chunk.trim()) {
+        // 纯空白：先攒着，不打断 runId（保持思考连续）
+        pendingWs += chunk;
+        return;
+      }
+      runId ??= crypto.randomUUID();
+      // ⚠️ 必须把暂存的空白**拼进这次内容**再上报。
+      //    单独发 pendingWs 会被 reportThinking 的「纯空白不报」兜底砍掉，
+      //    导致思考文本里的段落换行全部丢失（实测 903 vs 907 字符）。
+      const text = pendingWs ? pendingWs + chunk : chunk;
+      pendingWs = '';
+      sawAny = true;
+      reportThinking(progress, text, runId);
     },
-    /** 思考结束（被正文 / 非空工具调用 / finish_reason 打断）：发完尾巴并另起一块。 */
+    /** 思考被打断（正文 / 工具调用 / usage）：清空 runId，下一段另起一块。 */
     endThinkingRun() {
-      flush();
+      // 尾部空白没人接，直接丢（避免在块尾留一堆空行）
+      pendingWs = '';
       runId = undefined;
     },
     /** 有没有产生过任何非空思考（供调用方决定是否上报统计）。 */
     taken() {
-      return buf.length > 0;
+      return sawAny;
     },
   };
 }
@@ -2620,6 +2795,22 @@ function isDataPart(part) {
   }
 }
 
+/**
+ * 是不是「思考内容」part？
+ *
+ * `LanguageModelThinkingPart` 是较新的 API（1.150+ 才有实例可用），
+ * 旧版 VS Code 上构造函数不存在 —— 必须 typeof 守卫，否则 instanceof 会抛。
+ */
+function isThinkingPart(part) {
+  const Ctor = vscode.LanguageModelThinkingPart;
+  if (typeof Ctor !== 'function') return false;
+  try {
+    return part instanceof Ctor;
+  } catch {
+    return false;
+  }
+}
+
 // 把「文本 + 若干图片」组装成 OpenAI 兼容的 content。
 // 没有图片时保持纯字符串（兼容性最好），有图片才升级成多模态数组。
 function buildContent(text, images) {
@@ -2645,10 +2836,23 @@ function toOpenAIMessages(messages) {
     const images = [];
     const toolCalls = [];
     const toolResults = [];
+    // 历史 assistant 消息里的「思考内容」。
+    //
+    // 为什么收集它（2026-12-11 加，参考 vizards.deepseek-v4-for-copilot）：
+    // Copilot Chat 会把上一轮的思考以 LanguageModelThinkingPart 的形式塞进历史。
+    // 如果不处理，这些 part 会被**静默丢弃** —— 模型看不到自己上一轮怎么想的，
+    // 只能从正文反推。实测这会让思考风格漂移（更容易切回英文、更短）。
+    //
+    // 上游 OpenAI 兼容字段叫 reasoning_content，和 assistant 消息同级。
+    let thinking = '';
 
     for (const part of msg.content) {
       if (part instanceof vscode.LanguageModelTextPart) {
         text += part.value;
+      } else if (role === 'assistant' && isThinkingPart(part)) {
+        // LanguageModelThinkingPart.value 可能是字符串或字符串数组
+        const v = part.value;
+        thinking += Array.isArray(v) ? v.join('') : (typeof v === 'string' ? v : '');
       } else if (isDataPart(part)) {
         // 图片 → OpenAI image_url（data URL 内联）
         const mime = String(part.mimeType || '');
@@ -2673,9 +2877,11 @@ function toOpenAIMessages(messages) {
     }
 
     if (role === 'assistant') {
-      if (text || toolCalls.length) {
+      if (text || toolCalls.length || thinking) {
         const m = { role: 'assistant', content: text || '' };
         if (toolCalls.length) m.tool_calls = toolCalls;
+        // 把历史思考回填给上游。空字符串不传（有些模型会因此拒绝请求）。
+        if (thinking.trim()) m.reasoning_content = thinking;
         out.push(m);
       }
     } else if (text || images.length) {
@@ -2793,11 +2999,21 @@ function estimateContentTokens(parts) {
     } else if (typeof DataPart === 'function' && part instanceof DataPart) {
       const mime = String(part.mimeType || '');
       if (mime === USAGE_MIME) continue; // 我们自己上报的 usage，不算上下文
-      // 图片：上游会把它压成一小段文字描述，给个保守常量而不是按字节数算
-      if (mime.startsWith('image/')) { total += 768; continue; }
+      // 图片：上游会把它压成一小段文字描述，给个保守常量而不是按字节数算。
+      // 384 是参考插件（tokens.js 的 IMAGE_PART_FIXED_TOKENS）实测出来的值，
+      // 比按字节数估可靠。
+      if (mime.startsWith('image/')) { total += 384; continue; }
+      // 文档等其它二进制：按字节数估，但要封顶，避免一个大附件吃满预算
       total += Math.min(Math.floor((part.data?.byteLength || 0) / 4), 4000);
+    } else if (isThinkingPart(part)) {
+      // 历史思考也是真实上下文（我们 1.0.6 起会把它回填给上游），必须算进去。
+      // ⚠️ 不能靠下面的「未知 part 序列化兜底」—— `JSON.stringify(part)` 会把
+      //    id 等元数据也算进来，偏高。ThinkingPart.value 可能是 string 或 string[]。
+      const v = part.value;
+      if (typeof v === 'string') total += estimateTokens(v);
+      else if (Array.isArray(v)) for (const s of v) total += estimateTokens(String(s ?? ''));
     } else {
-      // 未知 part（含 ThinkingPart）：用序列化长度粗略兜底
+      // 未知 part（含 PromptTsxPart 等）：用序列化长度粗略兜底
       total += estimateTokens(safeJson(part));
     }
   }
@@ -2983,14 +3199,19 @@ class WorkBuddyProvider {
       const thinkHint = thinkSchema
         ? `\n思考档位：${thinkSchema.properties.reasoningEffort.enum.length} 档可选`
         : '';
+      // 积分倍率：同一次对话 kimi-k3-1（×1.62）花的是 deepseek-v4.1-flash
+      // （×0.11）的 15 倍。下拉框里直接显示，用户才可能注意到这件事。
+      const multLabel = modelMultiplierLabel(m);
+      const rateHint = modelRateHint(m);
       return {
         id: m.id,
         name,
         family: 'workbuddy',
         version: '1.0.0',
-        detail: `${Math.round(ctx / 1000)}k 上下文 · WorkBuddy`,
+        detail: `${Math.round(ctx / 1000)}k 上下文${multLabel ? ` · ${multLabel}` : ''} · WorkBuddy`,
         tooltip:
           `${clean}\n${ctx} 上下文 / ${maxOut} 输出\nWorkBuddy 积分计费` +
+          rateHint +
           (m.account_name ? `\n账号：${m.account_name}${m.account_current ? '（桌面端当前选中）' : ''}` : '') +
           (groupName ? `\n分组：${groupName}` : '') +
           thinkHint,
@@ -3136,13 +3357,19 @@ class WorkBuddyProvider {
         if (token.isCancellationRequested) break;
 
         // usage 出现在最后一个 chunk（此时 choices 里通常只有一个空 delta）
-        if (chunk.usage) usageReported = chunk.usage;
+        if (chunk.usage) {
+          usageReported = chunk.usage;
+          // 见到 usage 就说明这一轮彻底结束了，下一轮思考必须另起一块
+          // （参考插件在 onUsage 里也做同样的事）
+          endThinkingRun();
+        }
 
         const choice = chunk.choices?.[0];
         if (choice) {
           const delta = choice.delta || {};
 
-          // 思考内容：攒批上报，runId 在一轮内保持不变
+          // 思考内容：逐 delta 直接上报，runId 在连续思考期间保持不变。
+          // 只有正文 / 工具调用 / finish_reason 才会打断当前这一块。
           if (delta.reasoning_content) {
             reasoningChars += delta.reasoning_content.length;
             feedThinking(delta.reasoning_content);

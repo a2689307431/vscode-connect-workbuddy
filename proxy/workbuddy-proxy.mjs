@@ -1501,8 +1501,8 @@ const MODEL_ALIASES = {
 // 模型清单按区域分开存：两个市场的模型 id 完全不重叠，
 // 共用一份会导致「查 CN 的清单去纠 GLOBAL 的模型名」这种错误。
 const modelState = {
-  cn: { ids: null, catalog: null, verified: null },
-  global: { ids: null, catalog: null, verified: null },
+  cn: { ids: null, catalog: null, verified: null, promotions: [] },
+  global: { ids: null, catalog: null, verified: null, promotions: [] },
 };
 
 let verifiedIds = null;    // 实测 200 的 id 集合（可选，用于标注）
@@ -1560,6 +1560,108 @@ function knownModelIds(region = 'cn') {
 // 模型目录端点（照抄插件 MODELS_CATALOG_PATH @2257）
 const MODELS_CATALOG_PATH = '/v2/enterprises/personal/models';
 
+// ── 积分倍率（模型目录的 `credits` 字段）────────────────────────────────
+//
+// 上游给每个模型一个积分倍率，形如 `"x0.11 credits"` / `"x0.00"` / `"x0.69"`：
+// 同一次对话，`kimi-k3-1`（x1.62）花的积分是 `deepseek-v4.1-flash`（x0.11）的
+// **约 15 倍**，`hy4flash-free`（x0.00）则完全免费。用户不看这个数字，
+// 根本不知道自己在花多少钱。
+//
+// 照抄插件 parseCreditMultiplier()：用正则从字符串里抠出 `x<数字>`，
+// 抠不出就返回 undefined（**绝不猜**——显示一个错误的价格比不显示更糟）。
+function parseCreditMultiplier(value) {
+  if (typeof value !== 'string') return undefined;
+  const m = /x\s*([0-9]*\.?[0-9]+)/i.exec(value);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/** 把倍率格式化成给人看的样子：0 → "免费"，0.11 → "×0.11"。 */
+function creditMultiplierLabel(mult) {
+  if (typeof mult !== 'number' || !Number.isFinite(mult)) return '';
+  if (mult === 0) return '免费';
+  return `×${mult}`;
+}
+
+/**
+ * 促销条目（`data.modelPromotions`）→ 内部形状。
+ *
+ * 上游结构：
+ *   { id, kind, enabled, modelIds: [], priority, badge: {label, color, icon},
+ *     hover: {textZh, action}, discount: {discountedCredits:"0x", factor:0, displayMode},
+ *     schedule: {timezone, validFrom, validUntil} }
+ *
+ * ⚠️ **`enabled: true` 不代表现在生效**。实测 2026-12-11 拉到的
+ *    `hy4-flash-free-trial-202611` 仍然是 `enabled: true`，但
+ *    `validUntil` 是 `2026-12-01` —— 早就过期了。只看 enabled 会把
+ *    过期促销当成生效中，给用户显示一个不存在的优惠价。
+ */
+function parsePromotions(raw) {
+  const out = [];
+  for (const p of Array.isArray(raw) ? raw : []) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.enabled === false) continue;
+    const modelIds = Array.isArray(p.modelIds)
+      ? p.modelIds.filter((x) => typeof x === 'string')
+      : [];
+    if (!modelIds.length) continue;
+
+    // 折后倍率：discountedCredits 是字符串（"0x" / "0.06x" / "0.06"），
+    // factor 是数字。两个都试，字符串优先（照抄插件）。
+    let mult;
+    const dc = p.discount?.discountedCredits;
+    if (typeof dc === 'string') {
+      const stripped = dc.replace(/x$/i, '').trim();
+      const n = Number(stripped);
+      if (stripped !== '' && Number.isFinite(n) && n >= 0) mult = n;
+    }
+    if (mult === undefined && typeof p.discount?.factor === 'number'
+      && Number.isFinite(p.discount.factor) && p.discount.factor >= 0) {
+      mult = p.discount.factor;
+    }
+
+    const from = Date.parse(p.schedule?.validFrom ?? '');
+    const until = Date.parse(p.schedule?.validUntil ?? '');
+    out.push({
+      id: typeof p.id === 'string' ? p.id : '',
+      modelIds,
+      label: typeof p.badge?.label === 'string' ? p.badge.label : '',
+      text: typeof p.hover?.textZh === 'string' ? p.hover.textZh
+        : (typeof p.hover?.textEn === 'string' ? p.hover.textEn : ''),
+      multiplier: mult,
+      displayMode: p.discount?.displayMode === 'replace' ? 'replace' : 'strikethrough',
+      from: Number.isFinite(from) ? from : null,
+      until: Number.isFinite(until) ? until : null,
+      priority: typeof p.priority === 'number' ? p.priority : 0,
+    });
+  }
+  // 高优先级在前 —— 同分时促销优先（照抄插件：价格徽章比权限徽章更有行动价值）
+  out.sort((a, b) => b.priority - a.priority);
+  return out;
+}
+
+/** 这条促销现在生效吗？（按时间窗口判断，不看 enabled） */
+function isPromotionActive(promo, now = Date.now()) {
+  if (!promo) return false;
+  if (promo.from !== null && now < promo.from) return false;
+  if (promo.until !== null && now >= promo.until) return false;
+  return true;
+}
+
+/**
+ * 某模型当前生效的最高优先级促销。
+ *
+ * 促销的存在感全靠这个函数 —— 过期的必须过滤掉，否则用户会看到
+ * 「限时免费」但实际照常扣费，那比不显示更糟。
+ */
+function activePromotionFor(modelId, promotions) {
+  for (const p of Array.isArray(promotions) ? promotions : []) {
+    if (p.modelIds.includes(modelId) && isPromotionActive(p)) return p;
+  }
+  return null;
+}
+
 // 拉目录并按插件规则筛选。这是权威清单 —— 和 DSH 里看到的一致。
 async function refreshModelIds(region = 'cn') {
   try {
@@ -1584,11 +1686,27 @@ async function refreshModelIds(region = 'cn') {
       const st = modelState[region] ?? modelState.cn;
       st.catalog = selected;
       st.ids = new Set(selected.map((m) => m.id));
+      // 促销和模型清单在**同一个响应**里，不额外发请求。
+      // 存原始（已解析成内部形状），用的时候再按时间窗口筛。
+      st.promotions = parsePromotions(data.modelPromotions);
       const media = selected.filter((m) => (m.tags ?? []).some((t) => MEDIA_TAGS.includes(t)));
       const chat = selected.filter((m) => !media.includes(m));
       log(`[${region}] 已同步 ${selected.length} 个模型（chat ${chat.length} / 媒体 ${media.length}）：`);
       log('  ' + chat.map((m) => m.id).join(', '));
       if (media.length) log('  [媒体] ' + media.map((m) => m.id).join(', '));
+      // 倍率是「选哪个模型」的关键信息，启动时就记下来，省得用户猜
+      const rates = chat
+        .map((m) => ({ id: m.id, mult: parseCreditMultiplier(m.credits) }))
+        .filter((x) => x.mult !== undefined)
+        .sort((a, b) => a.mult - b.mult);
+      if (rates.length) {
+        log(`  倍率：${rates.map((r) => `${r.id}=${creditMultiplierLabel(r.mult)}`).join('  ')}`);
+      }
+      const active = st.promotions.filter((p) => isPromotionActive(p));
+      if (st.promotions.length) {
+        log(`  促销：${st.promotions.length} 条，其中生效 ${active.length} 条` +
+          (active.length ? `（${active.map((p) => `${p.label}:${p.modelIds.join('/')}`).join('，')}）` : ''));
+      }
       return true;
     }
     log('目录解析为空，退回该区域内置常量');
@@ -2149,6 +2267,12 @@ function modelList(region = 'cn') {
         ...[m.maxInputTokens ?? 0, m.maxAllowedSize ?? 0, cw?.defaultLength ?? 0, ...supported],
       ) || 0;
       const isMedia = (m.tags ?? []).some((t) => MEDIA_TAGS.includes(t));
+      // 积分倍率：同一次对话，kimi-k3-1（×1.62）花的是 deepseek-v4.1-flash
+      // （×0.11）的 15 倍。这是「选哪个模型」最该看的一个数。
+      const mult = parseCreditMultiplier(m.credits);
+      const promo = activePromotionFor(m.id, modelState[region]?.promotions);
+      // 促销生效时给一个「实际会扣多少」：折后倍率优先，拿不到就用原倍率
+      const effective = (promo && typeof promo.multiplier === 'number') ? promo.multiplier : mult;
       return {
         id: m.id,
         object: 'model',
@@ -2168,6 +2292,24 @@ function modelList(region = 'cn') {
         reasoning_effort_default: m.reasoning?.defaultEffort ?? null,
         can_disable_thinking: m.reasoning?.canDisableThinking === true,
         credits: m.credits ?? null,
+        // ── 积分倍率（1.0.6 起）──────────────────────────────────────
+        // credit_multiplier 是解析好的数字（0 = 免费），拿不到就是 null
+        credit_multiplier: typeof mult === 'number' ? mult : null,
+        credit_multiplier_label: creditMultiplierLabel(mult),
+        // 有生效中的促销时，把「实际扣多少」也带上（仅前端展示用）
+        ...(promo
+          ? {
+            promotion: {
+              label: promo.label,
+              text: promo.text,
+              multiplier: typeof promo.multiplier === 'number' ? promo.multiplier : null,
+              display_mode: promo.displayMode,
+              until: promo.until ? new Date(promo.until).toISOString() : null,
+            },
+            effective_credit_multiplier: typeof effective === 'number' ? effective : null,
+            effective_credit_multiplier_label: creditMultiplierLabel(effective),
+          }
+          : {}),
         tags: m.tags ?? [],
         is_media: isMedia,
         verified: modelState[region]?.verified
@@ -2599,10 +2741,28 @@ const server = http.createServer(async (req, res) => {
         const msgChars = JSON.stringify(msgs).length;
         const toolChars = body.tools ? JSON.stringify(body.tools).length : 0;
         const hasReasoning = msgs.some((m) => typeof m.content === 'string' && m.content.includes('reasoning'));
+        // 系统提示词的「语言」决定模型用什么语言思考（2026-12-11 实测：
+        // 同样的用户消息，加一句中文 system 后中文思考占比从 7% 升到 20%）。
+        // 所以记一条：有没有 system、开头是什么语言。
+        const sys = msgs.find((m) => m.role === 'system');
+        let sysInfo = '无';
+        if (sys) {
+          const t = typeof sys.content === 'string'
+            ? sys.content
+            : (Array.isArray(sys.content) ? sys.content.map((p) => p?.text ?? '').join('') : '');
+          let cjk = 0;
+          for (const ch of t) if (ch.codePointAt(0) >= 0x2e80) cjk++;
+          const ratio = t.length ? cjk / t.length : 0;
+          // 顺便记下 system 是不是被清空过（长度 0 但存在 = 转换环节丢了内容）
+          sysInfo = t.length
+            ? `有(${t.length}字符,${ratio > 0.3 ? '中文' : ratio > 0.05 ? '中英混杂' : '英文'})`
+            : '有(空内容⚠)';
+        }
         log(
           `请求画像 model=${body.model} msg=${msgs.length} ` +
           `chars=${msgChars} tools=${body.tools?.length ?? 0}(${toolChars}字符) ` +
-          `maxOut=${body.max_tokens ?? '(未设)'} stream=${wantStream}` +
+          `maxOut=${body.max_tokens ?? '(未设)'} stream=${wantStream} ` +
+          `system=${sysInfo}` +
           (hasReasoning ? ' [正文含reasoning字样]' : '')
         );
       } catch { /* 诊断失败不影响请求 */ }
