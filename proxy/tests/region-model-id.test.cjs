@@ -28,7 +28,7 @@ function slice(src, startMarker, endMarker) {
 const proxyCode =
   // REGIONS 声明单独用正则取（不能按行切：它和 wantsAllRegions 之间隔着上千行）
   /const REGIONS = \[[^\]]*\];/.exec(proxySrc)[0] +
-  slice(proxySrc, 'const ACCOUNT_MODEL_RE =', '/**\n * 当前该用哪个账号。');
+  slice(proxySrc, 'const ACCOUNT_MODEL_RE =', '/**\n * 当前该用哪个账号（');
 
 const proxyMod = { exports: {} };
 new Function('module', proxyCode + `

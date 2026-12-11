@@ -1070,9 +1070,12 @@ function parseAccountModel(modelId) {
 }
 
 /**
- * 当前该用哪个账号。
+ * 当前该用哪个账号（**区域内**的默认值）。
  * 优先 `store.current()`（桌面端选中 / rotatedAccount），与插件语义一致；
  * 拿不到就退到 accounts() 里 selected 的那个，再不行取第一个。
+ *
+ * ⚠️ 这只是「某个区域自己的默认值」。**跨区域的单一当前账号**见
+ *    `activeSelection()` —— 那才是 UI 上「切换账号」和 `/credits` 该跟随的东西。
  */
 async function pickCurrentAccount(region, accounts) {
   if (!accounts.length) return null;
@@ -1085,6 +1088,94 @@ async function pickCurrentAccount(region, accounts) {
     }
   } catch { /* ignore */ }
   return accounts.find((a) => a.selected === true) || accounts[0];
+}
+
+// ── 跨区域「当前账号」（bianb2b 在 issue #1 指出的坑）─────────────────────
+//
+// 问题：每个区域各算一个 `isCurrent`，两个区域都有账号时会出现**两条**
+// `isCurrent: true`。扩展的「切换账号」里有这个早退分支：
+//
+//     if (pick.isCurrent) { showInformationMessage('已经在用…'); return; }
+//
+// 于是双区混排后，点国际账号会被当成「已选中」直接返回，**切不动**。
+// 而且 `/credits`（不带 id）落到 region=cn 的当前账号 → 底部余额永远是国内那个。
+//
+// 修法（按他建议）：代理维护**一个**跨区域的当前账号 `{id, region}`，
+// `/accounts` 只标一个 `isCurrent`，`/accounts/select` 写它，`/credits` 不带 id 时跟随它。
+//
+// ⚠️ 必须**落盘**：每次重启 VS Code 都会重启代理，纯内存态的话重载后又回到国内账号，
+//    用户会以为切换没生效。存到 `<vault>/.active-account.json`（不放进 cn/ 或 global/，
+//    因为它是跨区域概念）。
+const ACTIVE_FILE = VAULT_ROOT ? path.join(VAULT_ROOT, '.active-account.json') : '';
+
+let activeCache = undefined; // undefined = 还没读过；null = 明确没有
+
+/** 读用户显式选过的跨区当前账号；没有/损坏就返回 null（调用方回退到区域默认）。 */
+function activeSelection() {
+  if (activeCache !== undefined) return activeCache;
+  activeCache = null;
+  if (!ACTIVE_FILE) return null;
+  try {
+    const j = JSON.parse(fs.readFileSync(ACTIVE_FILE, 'utf8'));
+    if (j && typeof j.id === 'string' && j.id && REGIONS.includes(j.region)) {
+      activeCache = { id: j.id, region: j.region };
+    }
+  } catch { /* 文件不存在 / 损坏 → 没有显式选择 */ }
+  return activeCache;
+}
+
+/** 写跨区当前账号。`null` = 清除（回到各区域自己的默认）。 */
+function setActiveSelection(sel) {
+  const next = sel && typeof sel.id === 'string' && sel.id && REGIONS.includes(sel.region)
+    ? { id: sel.id, region: sel.region }
+    : null;
+  activeCache = next;
+  if (!ACTIVE_FILE) return next;
+  try {
+    if (next) {
+      const tmp = `${ACTIVE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ ...next, at: Date.now() }, null, 2), {
+        encoding: 'utf8', mode: 0o600,
+      });
+      fs.renameSync(tmp, ACTIVE_FILE);
+    } else {
+      try { fs.unlinkSync(ACTIVE_FILE); } catch { /* 已经没了 */ }
+    }
+  } catch (e) {
+    log(`写入跨区当前账号失败：${e?.message || e}`);
+  }
+  return next;
+}
+
+/**
+ * 解析「现在到底该算哪个账号是当前」。
+ *
+ * 顺序：① 用户显式选过的（落盘）→ ② 各区域自己的默认（国内优先，保持旧行为）。
+ * 返回 `{ id, region }` 或 null。
+ */
+async function resolveActiveAccount() {
+  const explicit = activeSelection();
+  if (explicit) {
+    // 校验它还在：账号可能已经退登/被删
+    try {
+      const list = await listAccounts(explicit.region);
+      if (list.some((a) => a.id === explicit.id)) return explicit;
+    } catch { /* 读不到就先信它，避免因为一次抖动丢掉用户的选择 */ }
+    log(`跨区当前账号 ${explicit.id} 已不存在，回退到区域默认`);
+    setActiveSelection(null);
+  }
+  // 没显式选择 → 用国内区的默认（与 1.0.6 及以前完全一致）
+  try {
+    const list = await listAccounts('cn');
+    const cur = await pickCurrentAccount('cn', list);
+    if (cur) return { id: cur.id, region: 'cn' };
+  } catch { /* ignore */ }
+  try {
+    const list = await listAccounts('global');
+    const cur = await pickCurrentAccount('global', list);
+    if (cur) return { id: cur.id, region: 'global' };
+  } catch { /* ignore */ }
+  return null;
 }
 
 // ── 账号冷却（多账号自动切换用）────────────────────────────────────────────
@@ -2895,20 +2986,14 @@ const server = http.createServer(async (req, res) => {
       const list = all ? await listAccountsMulti(REGIONS) : await requireAccounts(res, region);
       if (!list) return;
 
-      // current / lastUsed 是按区域的概念；合并时每个账号标自己的 isCurrent
-      const currentByRegion = new Map();
-      if (!all) {
-        const cur = await pickCurrentAccount(region, list).catch(() => null);
-        if (cur) currentByRegion.set(region, cur.id);
-      } else {
-        for (const r of REGIONS) {
-          try {
-            const sub = list.filter((a) => a.region === r);
-            const cur = await pickCurrentAccount(r, sub).catch(() => null);
-            if (cur) currentByRegion.set(r, cur.id);
-          } catch { /* ignore */ }
-        }
-      }
+      // ── 「当前账号」是**跨区域唯一**的（issue #1 补充点）─────────────
+      //
+      // ⚠️ 早先是「每个区域各算一个 isCurrent」，合并模式下会出现两条
+      //    isCurrent: true → 扩展「切换账号」点任意一个都走 `if (pick.isCurrent) return`
+      //    → 双区混排后**点国际账号切不动**（bbb2b 实测报的）。
+      //    现在只解析出一个 {id, region}，`/accounts` 里只有它标 isCurrent。
+      const active = await resolveActiveAccount();
+      const isActive = (a) => !!active && active.id === a.id && active.region === (a.region || region);
 
       // 积分是「锦上添花」：任何账号读失败都只记 null，绝不让 /accounts 整个 500
       const creditMap = new Map();
@@ -2927,9 +3012,11 @@ const server = http.createServer(async (req, res) => {
         ...(all ? { regions: REGIONS } : {}),
         count: list.length,
         strategy: '默认用当前账号（与插件一致）；请求里的模型 id 带 @<accountId>| 前缀可锁定账号；失败才顺延到其它账号',
+        // 跨区域的单一当前账号。`active` 是唯一真源；`current` 保留给老客户端，
+        // 语义收窄成「这个区域自己的默认值」。
+        active: active ? { id: active.id, region: active.region } : null,
         current: all ? null : (() => {
-          const id = currentByRegion.get(region);
-          const hit = id ? list.find((a) => a.id === id) : null;
+          const hit = active && active.region === region ? list.find((a) => a.id === active.id) : null;
           return hit ? { id: hit.id, name: hit.accountName } : null;
         })(),
         lastUsed: all ? null : pool[region].lastUsed,
@@ -2945,7 +3032,8 @@ const server = http.createServer(async (req, res) => {
             domain: a.domain,
             source: a.source,
             desktopSelected: a.selected === true,
-            isCurrent: currentByRegion.get(aRegion) === a.id,
+            // ⚠️ 跨区唯一：整个列表中最多一个 true
+            isCurrent: isActive(a),
             tokenExpiresAt: a.tokenExpiresAtMs ? new Date(a.tokenExpiresAtMs).toISOString() : null,
             isLastUsed: a.id === pool[aRegion].lastUsed,
             // 冷却中（近期刚失败过，暂时轮到别的账号顶上）。
@@ -2982,8 +3070,16 @@ const server = http.createServer(async (req, res) => {
       try {
         let region = explicitRegion(u);
         if (!region) {
-          // 没显式指定：有 id 就按 id 反查，否则退回 cn（保持旧行为）
-          region = (accountId ? await regionOfAccountId(accountId) : null) || 'cn';
+          // 没显式指定：有 id 就按 id 反查；
+          // 没有 id 就**跟随跨区当前账号**（issue #1 补充点 ③）——
+          // 早先这里退回 cn，导致切到国际账号后状态栏仍显示国内余额。
+          if (accountId) {
+            region = (await regionOfAccountId(accountId)) || 'cn';
+          } else {
+            const active = await resolveActiveAccount();
+            region = active?.region || 'cn';
+            if (active) accountId = active.id;
+          }
         }
         const list = await listAccounts(region);
         if (!list.length) {
@@ -3112,12 +3208,16 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, region, ...r });
     }
 
-    // 手动切换当前账号（内存态；不落盘，重启代理后回到桌面端选中的那个）
+    // 手动切换当前账号
     //   POST { "id": "<accountId>", "region": "cn" }  指定账号
-    //   POST { "id": "", "region": "cn" }             清除，回到默认
+    //   POST { "id": "", "region": "cn" }             清除，回到区域默认
     //
     // ⚠️ 不传 region 时按 id 反查区域（issue #1）—— 扩展侧只知道账号 id，
     //    不一定知道它在国内还是国际。早先默认 cn，国际账号必然 404。
+    //
+    // ⚠️ **落盘**成跨区唯一的当前账号（`<vault>/.active-account.json`）。
+    //    纯内存态时每次 VS Code 重载都回到默认账号，用户会以为切换没生效
+    //    （bbb2b 在 issue #1 补充里明确提了这一点）。
     if (p === '/accounts/select' && req.method === 'POST') {
       let body;
       try {
@@ -3133,13 +3233,15 @@ const server = http.createServer(async (req, res) => {
 
       if (id === '') {
         stores[region].setRotatedAccount(undefined);
+        setActiveSelection(null);
         const list = await listAccounts(region).catch(() => []);
         const cur = await pickCurrentAccount(region, list).catch(() => null);
-        log('已恢复默认账号');
+        log('已恢复默认账号（清除跨区当前账号）');
         return send(res, 200, {
           ok: true,
           region,
           current: cur ? { id: cur.id, name: cur.accountName } : null,
+          active: activeSelection(),
         });
       }
 
@@ -3148,9 +3250,16 @@ const server = http.createServer(async (req, res) => {
       if (!hit) return send(res, 404, { error: { message: `account ${id} not found` } });
 
       stores[region].setRotatedAccount(id);
+      // 跨区唯一真源：UI 的「切换账号」和 /credits（不带 id）都跟它走
+      setActiveSelection({ id, region });
       clearCreditsCache(id, region);
-      log(`已切换到账号「${hit.accountName}」（${region}）`);
-      return send(res, 200, { ok: true, region, current: { id: hit.id, name: hit.accountName } });
+      log(`已切换到账号「${hit.accountName}」（${region}，已落盘）`);
+      return send(res, 200, {
+        ok: true,
+        region,
+        current: { id: hit.id, name: hit.accountName },
+        active: activeSelection(),
+      });
     }
 
     // ── OAuth 登录（无需 WorkBuddy 桌面客户端）────────────────────────────

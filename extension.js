@@ -1933,7 +1933,11 @@ async function cmdSwitchAccount(provider) {
     matchOnDescription: true,
   });
   if (!pick) return;
-  if (pick.isCurrent) {
+  // ⚠️ 这个早退必须**连区域一起比**。代理侧的 `isCurrent` 现在是跨区唯一的
+  //    （issue #1 补充点），但老代理仍可能给两个区各标一个 true —— 只比
+  //    `pick.isCurrent` 会让双区混排时点国际账号直接返回、**切不动**
+  //    （bbb2b 实测报的就是这个）。
+  if (pick.isCurrent && pick.region === trackedRegion) {
     vscode.window.showInformationMessage(
       `已经在用「${pick.label.replace(/^\$\([^)]+\)\s*/, '')}」`
     );
