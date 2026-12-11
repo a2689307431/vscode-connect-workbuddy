@@ -2,7 +2,7 @@
   "name": "vscode-connect-workbuddy",
   "displayName": "Connect WorkBuddy",
   "description": "把 WorkBuddy 的模型接进 VS Code Copilot Chat 的模型下拉框，支持多账号分组与剩余积分显示（非官方）",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "publisher": "connect-workbuddy",
   "license": "MIT",
   "engines": {
@@ -163,12 +163,17 @@
     "test:kde": "node proxy/tests/kde-proxy.test.cjs",
     "test:thinking": "node proxy/tests/thinking-schema.test.cjs",
     "test:selftest": "node proxy/workbuddy-proxy.mjs --selftest",
-    "test": "npm run test:selftest && npm run test:net && npm run test:parse && npm run test:kde && npm run test:thinking && npm run test:thinking-stream && npm run test:convert && npm run test:tokens && npm run test:failover && npm run test:rates",
+    "test": "npm run test:selftest && npm run test:net && npm run test:parse && npm run test:kde && npm run test:thinking && npm run test:thinking-stream && npm run test:convert && npm run test:tokens && npm run test:failover && npm run test:rates && npm run test:mid && npm run test:oauth && npm run test:gateway && npm run test:preset",
     "test:failover": "node proxy/tests/failover-report.test.cjs",
     "sync:upstream": "node scripts/sync-upstream.mjs",
     "test:rates": "node proxy/tests/credit-multiplier.test.cjs",
     "test:thinking-stream": "node proxy/tests/thinking-stream.test.cjs",
     "test:convert": "node proxy/tests/message-convert.test.cjs",
-    "test:tokens": "node proxy/tests/token-estimate.test.cjs"
+    "test:tokens": "node proxy/tests/token-estimate.test.cjs",
+    "test:region": "node proxy/tests/region-merge.test.cjs",
+    "test:mid": "node proxy/tests/region-model-id.test.cjs",
+    "test:oauth": "node proxy/tests/oauth-profile.test.cjs",
+    "test:gateway": "node proxy/tests/global-gateway.test.cjs",
+    "test:preset": "node proxy/tests/preset-models.test.cjs"
   }
 }

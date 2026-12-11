@@ -113,7 +113,11 @@ if (AUTH_TOKEN) {
 }
 
 const CN_CHAT_BASE = 'https://copilot.tencent.com';
+// 国际站默认网关（桌面端用的那个）。**不要直接用这个常量拼 URL** ——
+// 国际账号分两个品牌域（workbuddy.ai / codebuddy.ai），token 不跨品牌域通用，
+// 必须按凭据自己的 domain 选网关。用 globalBaseOf(cred.domain)。
 const GLOBAL_CHAT_BASE = 'https://www.workbuddy.ai';
+const GLOBAL_CODEBUDDY_BASE = 'https://www.codebuddy.ai';
 const PRODUCT = 'SaaS';
 
 // ── 定位 host-heartbeat 模块所在目录 ──────────────────────────────────────
@@ -320,9 +324,30 @@ function vaultDirFor(region) {
 }
 
 // 两个区各一份 store
+//
+// ⚠️ refresh 回调必须**按区域补默认 domain**再交给上游：
+//    上游 refreshToken() 用 `chatBase(cred)` 决定网关，而 chatBase 依赖
+//    `cred.domain`；`regionOf('')` 返回 'cn'，所以 global 账号一旦 domain
+//    丢失/为空，刷新请求会被打到国内网关 copilot.tencent.com → 必然失败
+//    → 账号被误判成「登录失效」。
+//    这里用 store 自己的 region 兜一个默认域名，保证刷新走对网关。
+function defaultDomainFor(region) {
+  return region === 'global' ? 'workbuddy.ai' : 'codebuddy.cn';
+}
+
+function refreshCredForRegion(region) {
+  return (cred) => {
+    const c = cred && typeof cred === 'object' ? cred : {};
+    if (!String(c.domain || '').trim()) {
+      return upstream.refreshToken({ ...c, domain: defaultDomainFor(region) });
+    }
+    return upstream.refreshToken(c);
+  };
+}
+
 const stores = {
-  cn: new Store({ region: 'cn', refresh: (c) => upstream.refreshToken(c), vaultDir: vaultDirFor('cn') }),
-  global: new Store({ region: 'global', refresh: (c) => upstream.refreshToken(c), vaultDir: vaultDirFor('global') }),
+  cn: new Store({ region: 'cn', refresh: refreshCredForRegion('cn'), vaultDir: vaultDirFor('cn') }),
+  global: new Store({ region: 'global', refresh: refreshCredForRegion('global'), vaultDir: vaultDirFor('global') }),
 };
 
 if (VAULT_ROOT) {
@@ -408,6 +433,7 @@ function importLegacyAccounts(region = 'cn') {
     // 账号池缓存作废，让接下来的 /accounts 立刻看到新账号
     pool[region].loadedAt = 0;
     stores[region].invalidateScan?.();
+    invalidateRegionCache();
     log(`[${region}] 已从旧 vault 导入 ${out.imported.length} 个账号：${out.imported.join('、')}`);
   }
   return out;
@@ -433,8 +459,26 @@ function isGlobalDomain(domain) {
   );
 }
 
+/**
+ * 国际站网关：按凭据**自己的 domain** 选品牌域。
+ * ⚠️ 照抄上游 globalBase()（host-heartbeat-*.js @5027）：
+ *    上游注释明确写着「International accounts are NOT interchangeable across
+ *    brand domains: a token issued at codebuddy.ai is rejected by the
+ *    workbuddy.ai gateway (and vice versa)」。
+ *
+ * 早先这里所有国际账号都硬写 www.workbuddy.ai，导致用 codebuddy.ai 品牌
+ * 登录的账号在「签到 / 模型目录 / 兜底聊天 / Origin-Referer」这几条代理自实现
+ * 的请求上全部打错网关 → 401/404。正常聊天走 upstream.chatStream（它自己
+ * 有 globalBase 分支）不受影响，所以表现为「能聊天但签到和模型列表是空的」。
+ */
+function globalBaseOf(domain) {
+  const d = String(domain || '').trim().toLowerCase();
+  if (d === 'codebuddy.ai' || d.endsWith('.codebuddy.ai')) return GLOBAL_CODEBUDDY_BASE;
+  return GLOBAL_CHAT_BASE;
+}
+
 function chatBaseOf(cred) {
-  return isGlobalDomain(cred?.domain) ? GLOBAL_CHAT_BASE : CN_CHAT_BASE;
+  return isGlobalDomain(cred?.domain) ? globalBaseOf(cred?.domain) : CN_CHAT_BASE;
 }
 
 // resolve() 内部可能触发刷新（refreshToken 一次性）。同一个区域的并发
@@ -984,21 +1028,45 @@ const KIND_MESSAGE = {
 /** 这些分类说明「这把凭据不行了」，应当触发重新登录。 */
 const DEAD_KINDS = new Set(['session_dead', 'account_restricted']);
 
+// 区域常量提到这里（原本定义在 1400 行开外），因为下面的 encodeAccountModel
+// 在模块顶部区就要用到。放在前面纯粹是「读代码时先定义后使用」的习惯，
+// `const` 在模块求值时完成初始化，函数体内引用不受位置影响。
+const REGIONS = ['cn', 'global'];
+
 // ── 账号分组（模型 id 里编码账号）──────────────────────────────────────────
 // 不轮询。默认用「当前账号」——和插件完全一致，即 WorkBuddyCredentialStore.current()
 // （桌面端选中的那个，或 rotatedAccount）。
 // 想在客户端里直接指定账号时，用 /v1/models?perAccount=1 拿到的 id：
-//     "@<accountId>|<modelId>"
+//     "@<accountId>|<modelId>"      （旧形态，兼容）
+//     "@<region>:<accountId>|<modelId>"   （新形态，带区域）
 // 客户端原样回传即可，代理会剥掉前缀并锁定那个账号。
-const ACCOUNT_MODEL_RE = /^@([0-9A-Za-z_-]{6,64})\|(.+)$/;
+//
+// ⚠️ 为什么前缀必须带区域（2026-12-12，修 issue #1 时发现）：
+//    `workbuddyAccountId()` 是 `sha256("workbuddy\0" + (uin ?? uid ?? nickname))`，
+//    **完全不看区域**。所以同一个 uin 只要在国内站和国际站各登录一次，
+//    两边算出来的 accountId 完全一样 —— 这时候：
+//      · `/v1/models?perAccount=1` 会给两个区域产出**逐字节相同的模型 id**，
+//        VS Code 侧两个分组里的条目 id 冲突，选中哪个都分不清；
+//      · `regionOfAccountId()` 只会找到最先遍历到的那个区域（恒为 cn），
+//        于是国际账号的对话被发到国内站 → 404 / 计费错账号。
+//    把区域编进前缀，这两个问题一起消失。旧形态仍然解析，
+//    只是拿不到区域，仍然走 `regionOfAccountId` 反查。
+const ACCOUNT_MODEL_RE = /^@(?:([a-z]+):)?([0-9A-Za-z_-]{6,64})\|(.+)$/;
 
-function encodeAccountModel(accountId, modelId) {
-  return `@${accountId}|${modelId}`;
+function encodeAccountModel(accountId, modelId, region = null) {
+  const r = REGIONS.includes(region) ? `${region}:` : '';
+  return `@${r}${accountId}|${modelId}`;
 }
 
 function parseAccountModel(modelId) {
   const m = ACCOUNT_MODEL_RE.exec(String(modelId || ''));
-  return m ? { accountId: m[1], model: m[2] } : null;
+  if (!m) return null;
+  return {
+    // 旧形态没有区域信息 → null，调用方自行反查
+    region: REGIONS.includes(m[1]) ? m[1] : null,
+    accountId: m[2],
+    model: m[3],
+  };
 }
 
 /**
@@ -1215,12 +1283,29 @@ function readFailover(res) {
 //   ③ GET  {base}/v2/plugin/auth/token?state=<state>
 //        code=11217 "login ing..."  → 还没登录，继续轮询
 //        code=0/200 + accessToken   → 成功
-//   ④ GET  {base}/v2/plugin/login/account（Bearer）→ uid/nickname/enterpriseId
+//   ④ GET  {base}/v2/plugin/account（Bearer）→ uid/nickname/uin/enterpriseId
 //
-// 这条路完全是 HTTP，不依赖桌面客户端，所以 Linux / macOS / Windows 通用。
+// ⚠️ 第 ④ 步的路径是 **`/v2/plugin/account`**，不是 `/v2/plugin/login/account`。
+//    早先照抄 DSH 的 `src/oauth.ts` 写成了 `/login/account`，实测那个端点
+//    恒定返回 `{"code":12151,"msg":"12151:not choose login account"}`
+//    （HTTP 200，但 `data` 为空）。后果是 `oauthCollectAccount()` 拿不到身份
+//    → `nickname` / `uin` / `uid` 全空 → `workbuddyAccountId()`
+//    塌缩成 `sha256("workbuddy\0")` = `e44e62b3dcc4513e9130fab5`
+//    → 命中 `PHANTOM_ACCOUNT_IDS` → 刚写进 vault 的文件立刻被幽灵净化删掉
+//    → 用户看到「登录成功，账号名是 e 开头一串乱码，但账号池和模型列表里都没有」。
+//    实测（2026-12-12，用真实 cn token）：
+//      /v2/plugin/login/account → code=12151，无 data
+//      /v2/plugin/account       → code=0，data={uid,nickname,uin,type,...}
+//    `lib/` 里的上游模块用的也是 `/v2/plugin/account`（见 isGatewayAuthRejection
+//    上方注释提到的「SAME token answered 200 on /v2/plugin/account」）。
 const OAUTH_API_PREFIX = '/v2/plugin';
+const OAUTH_ACCOUNT_PATH = '/v2/plugin/account';
 const OAUTH_CN_BASE = 'https://www.codebuddy.cn';
 const OAUTH_GLOBAL_BASE = 'https://www.workbuddy.ai';
+const OAUTH_GLOBAL_CODEBUDDY_BASE = 'https://www.codebuddy.ai';
+// 国际站允许的 OAuth 起点（白名单）。token 不跨品牌域通用，所以要能选对域，
+// 但绝不能变成「任意 base 都能把凭据发过去」—— 那等于凭据外泄通道。
+const OAUTH_GLOBAL_BASES = [OAUTH_GLOBAL_BASE, OAUTH_GLOBAL_CODEBUDDY_BASE];
 const OAUTH_SESSION_TTL_MS = 10 * 60 * 1000; // state 有效期 10 分钟
 
 /** loginId -> { region, base, state, expiresAtMs, done, result?, error? } */
@@ -1229,7 +1314,14 @@ const oauthSessions = new Map();
 function oauthBase(region, explicitBase) {
   if (region === 'cn') return OAUTH_CN_BASE;
   const t = typeof explicitBase === 'string' ? explicitBase.trim().replace(/\/+$/, '') : '';
-  return t || OAUTH_GLOBAL_BASE;
+  if (!t) return OAUTH_GLOBAL_BASE;
+  // 只认白名单里的国际站品牌域
+  const hit = OAUTH_GLOBAL_BASES.find((b) => b === t);
+  if (!hit) {
+    log(`OAuth：忽略非白名单的 base（${t}），改用默认国际站`);
+    return OAUTH_GLOBAL_BASE;
+  }
+  return hit;
 }
 
 function oauthFirstString(src, keys) {
@@ -1302,15 +1394,30 @@ async function oauthCollectAccount(session, accessToken, tokenData) {
   if (domain) headers['X-Domain'] = domain;
 
   let profile = {};
+  let profileError = '';
   try {
-    const r = await fetch(`${session.base}${OAUTH_API_PREFIX}/login/account`, {
+    const r = await fetch(`${session.base}${OAUTH_ACCOUNT_PATH}`, {
       method: 'GET',
       headers,
       signal: AbortSignal.timeout(30_000),
     });
     const doc = await r.json().catch(() => null);
-    if (doc) profile = oauthEnvelopeData(doc);
-  } catch { /* 资料拿不到不致命 */ }
+    if (doc) {
+      // 上游业务码：0/200 才算成功。非 0 时 `data` 可能是空对象，
+      // 直接取会把「没拿到资料」误当成「资料里没有昵称」。
+      const code = typeof doc.code === 'number' ? doc.code : -1;
+      if (code === 0 || code === 200) {
+        profile = oauthEnvelopeData(doc);
+      } else {
+        profileError = `code=${code} ${doc.msg || ''}`.trim();
+      }
+    } else {
+      profileError = `HTTP ${r.status}，非 JSON`;
+    }
+  } catch (e) {
+    profileError = e?.message || String(e);
+  }
+  if (profileError) log(`登录取资料失败（${OAUTH_ACCOUNT_PATH}）：${profileError}`);
 
   const expiresAtMs =
     oauthExpiryMs(tokenData, ['expiresAt', 'expires_at'], ['expiresIn', 'expires_in']) ?? 0;
@@ -1378,6 +1485,29 @@ async function oauthPoll(loginId, region = 'cn') {
   s.done = true;
   try {
     const credential = await oauthCollectAccount(s, accessToken, data);
+
+    // ⚠️ 身份字段全空 → 绝不能写库（2026-12-12 用户实际踩到的坑）。
+    //
+    //    `workbuddyAccountId()` 是 `sha256("workbuddy\0" + (uin ?? uid ?? nickname))`。
+    //    三个字段都没有时，stable 退化成空串 → id 恒定塌缩成
+    //    `e44e62b3dcc4513e9130fab5`，而这个 id 在 PHANTOM_ACCOUNT_IDS 名单里，
+    //    `purgePhantomVaultFiles()` 下一轮就会把刚写的文件删掉。
+    //
+    //    结果对用户来说是：「登录成功，账号名是 e 开头一串乱码，
+    //    但账号池和模型列表里都没有」—— 看起来像登录失败了，其实 token 拿到了，
+    //    只是身份没取到、被自己的净化逻辑吃掉了。
+    //
+    //    正确做法是**在源头拒绝**并告诉用户原因，而不是写一份注定被删的凭据。
+    if (!credential.nickname && !credential.uin && !credential.uid) {
+      s.error =
+        '登录成功但没能取到账号身份（昵称 / uin / uid 全空），这份凭据无法使用。' +
+        '多半是上游 `/v2/plugin/account` 拒绝了这次请求，请重试；' +
+        '若反复出现，请附上 WorkBuddy 输出面板的日志反馈。';
+      oauthSessions.delete(loginId);
+      log('✗ OAuth 登录中止：身份字段全空，拒绝写入 vault');
+      return { done: true, error: s.error };
+    }
+
     const accountId = await stores[s.region].addOAuthAccount(credential);
     // 让账号池立刻能看到新账号
     pool[s.region].loadedAt = 0;
@@ -1408,6 +1538,103 @@ async function oauthPoll(loginId, region = 'cn') {
  *     catch (e) { return send(res, 500, { error: { message: String(e?.message || e) } }); }
  * 改动一处错误格式就要同步改四遍，很容易漏。
  */
+// ── 多区域支持（issue #1）─────────────────────────────────────────────────
+//
+// 背景：账号池按区域分开（vault/cn、vault/global），早先所有端点都只认
+// `?region=cn|global`，默认 cn。国际站账号登录成功后凭据写进了 vault/global，
+// 但扩展侧从来不传 region，于是「登录国际站 = 白登」。
+//
+// 现在支持两种跨区域用法：
+//   · `?all=1`        → 合并两个区域返回，每条带 `region` 字段
+//   · 按账号 id 反查   → `/credits?id=<id>` 自动判断该账号属于哪个区域
+//
+// 注意：**不能简单地默认 all=1**。合并意味着每次请求都要读两个 vault
+// （多一次 Rust/磁盘 IO），而且 `/v1/models` 的结果会被 VS Code 缓存 ——
+// 区域信息必须显式出现在 model id 前缀里，靠客户端传对 region 更可靠。
+// （`REGIONS` 定义在文件顶部「账号分组」一节，那里是 encodeAccountModel 的位置。）
+
+/** 该请求是否要合并两个区域。 */
+function wantsAllRegions(u) {
+  return u.searchParams.get('all') === '1';
+}
+
+/** 显式指定的区域；没指定就是 null（调用方自行决定默认值）。 */
+function explicitRegion(u) {
+  const r = u.searchParams.get('region');
+  return r === 'global' ? 'global' : (r === 'cn' ? 'cn' : null);
+}
+
+// id → region 的短期缓存。
+//
+// 为什么需要：`/chat/completions` 每次请求都要按模型前缀反查区域。
+// `listAccounts()` 本身有 30 秒缓存，但两个区域都要 await 一遍、
+// 还要 some() 遍历。聊天是高频路径，这里多一层直接命中更划算。
+//
+// TTL 用 60 秒：账号增删改名的频率很低，而且真变了也只是路由错一次，
+// 下一次请求前 `listAccounts` 的 30 秒缓存过期后会自然纠正。
+const REGION_OF_ID_TTL_MS = 60_000;
+const regionOfIdCache = new Map(); // accountId → { region, at }
+
+/** 账号池变动时清掉（登录 / 导入 / 切换账号后调用）。 */
+function invalidateRegionCache() {
+  regionOfIdCache.clear();
+}
+
+/**
+ * 按账号 id 反查它属于哪个区域（先查一个区域的池，再查另一个）。
+ *
+ * 为什么需要：`/credits?id=xxx`、`/accounts/select`、`/chat/completions`
+ * 这些请求里，客户端只给了账号 id，不一定知道它在国内还是国际。
+ * 早先直接按 cn 查，国际账号必然 404。
+ *
+ * @returns {Promise<'cn'|'global'|null>} 找不到返回 null
+ */
+async function regionOfAccountId(accountId) {
+  if (!accountId) return null;
+
+  const hit = regionOfIdCache.get(accountId);
+  if (hit && Date.now() - hit.at < REGION_OF_ID_TTL_MS) return hit.region;
+
+  const found = [];
+  for (const r of REGIONS) {
+    try {
+      const list = await listAccounts(r);
+      if (list.some((a) => a.id === accountId)) found.push(r);
+    } catch { /* 该区域读不到就继续试下一个 */ }
+  }
+  if (!found.length) return null;
+
+  // ⚠️ 同一 uin 在两区会算出相同 id（见 ACCOUNT_MODEL_RE 上方注释）。
+  //    这时反查结果是歧义的，只能保守地选第一个；真正可靠的区域在
+  //    模型 id 前缀里（`@<region>:<id>|`），调用方应优先用那个。
+  //    这里打条日志，方便排查「明明选了国际模型却发到国内」。
+  if (found.length > 1) {
+    log(`⚠️ 账号 ${accountId} 在国内站和国际站都存在（id 冲突），按 ${found[0]} 处理；` +
+        '客户端应改用带区域前缀的模型 id');
+  }
+  regionOfIdCache.set(accountId, { region: found[0], at: Date.now() });
+  return found[0];
+}
+
+/**
+ * 读某个区域（或全部区域）的账号池。
+ *
+ * @param {string[]} regions 要读的区域列表（`['cn']` / `['cn','global']`）
+ * @returns {Promise<Array>} 账号数组，每个带 `region` 字段；单区域失败不影响其它
+ */
+async function listAccountsMulti(regions) {
+  const out = [];
+  for (const r of regions) {
+    try {
+      const list = await listAccounts(r);
+      for (const a of list) out.push({ ...a, region: r });
+    } catch (e) {
+      log(`读取 ${r} 区域账号失败：${e?.message || e}`);
+    }
+  }
+  return out;
+}
+
 async function requireAccounts(res, region) {
   try {
     return await listAccounts(region);
@@ -1516,6 +1743,84 @@ const MEDIA_TAGS = ['text-to-image', 'image-to-image', 'text-to-video', 'image-t
 
 function isRouterModelId(id) {
   return ROUTER_MODEL_IDS.has(id);
+}
+
+// ── 档位预设（快速 / 均衡 / 极致 …）───────────────────────────────────────
+//
+// ⚠️ `fast-model` / `balanced-model` / `primary-model` / `max-model` **不在**
+//    ROUTER_MODEL_IDS 里 —— 上游把它们当真实条目发布。但实测行为等同于路由器：
+//    由服务端决定最终落哪个模型。
+//
+// 实测（2026-12-12，各 3~4 次，路由稳定）：
+//
+//   国内站（名字是中文）：
+//     fast-model     「快速」 ×0.15 → 实际落到 `hy4-flash-free`（**credit=0，免费**）
+//     balanced-model 「均衡」 ×0.5  → 实际落到 `hy4`
+//     deep-model     「极致」 ×1    → 实际落到 `hy4`
+//   国际站（名字是英文，**不是别名**，是独立模型）：
+//     fast-model     「Fast」     ×0.34 → resp.model 原样返回，credit=0
+//     balanced-model 「Balanced」 ×0.59 → 独立
+//     primary-model  「Primary」  ×3.31 → 独立（免费账号 11158 无权限）
+//     max-model      「Max」      ×1.33 → 独立
+//
+// ⚠️ **目录给预设的倍率不可信**：国内 `fast-model` 标 ×0.15，实际走的是免费
+//    的 `hy4-flash-free`；`balanced-model`(×0.5) 和 `deep-model`(×1) 落到的是
+//    同一个 `hy4`。所以这些条目的 `credit_multiplier` 是「档位名义价」，
+//    不是真实计费。UI 必须说清楚（见 is_preset / preset_observed）。
+//
+// 用户的要求（2026-12-12）：**这类档位预设排在模型列表最上面**。
+const PRESET_MODEL_IDS = new Set([
+  'fast-model',
+  'balanced-model',
+  'deep-model',
+  'primary-model',
+  'max-model',
+]);
+
+/** 预设的显示顺序（越小越靠前），按「能力递增」排。两区各一套，不冲突。 */
+const PRESET_ORDER = new Map([
+  ['fast-model', 0],
+  ['balanced-model', 1],
+  ['deep-model', 2],
+  ['primary-model', 2],
+  ['max-model', 3],
+]);
+
+/**
+ * 置顶徽章。用 U+2460 起的圈号：实测 `localeCompare` 下能稳定排在
+ * ASCII 名（Hy4 / GLM / DeepSeek…）之前，而 `★` `▸` `⚡` 与中文名混排时
+ * 顺序会反转，不可靠。
+ */
+const PRESET_BADGES = ['①', '②', '③', '④', '⑤'];
+
+/**
+ * 实测观测到的落地模型（**仅国内站**，2026-12-12）。
+ *
+ * ⚠️ 必须按区域区分：国际站也有同名 `fast-model` / `balanced-model`，
+ *    但它们是**独立模型**（`resp.model` 原样返回），不是别名。
+ *    只按 id 查会让国际站错误地显示「→ hy4-flash-free」。
+ *
+ * ⚠️ 值里**不要带括号或「免费」字样**：客户端会把它拼进模型名
+ *    （`快速（hy4-flash-free · ≈×0.15）`），再套一层括号就成了
+ *    `hy4-flash-free（免费）` 这种嵌套，很难看。倍率由客户端单独显示。
+ *
+ * **只是提示，不是契约** —— 服务端随时可能改，所以只在名字/tooltip 里说明，
+ * 绝不拿它做计费或路由决策。
+ */
+const PRESET_OBSERVED_CN = new Map([
+  ['fast-model', 'hy4-flash-free'],
+  ['balanced-model', 'hy4'],
+  ['deep-model', 'hy4'],
+]);
+
+/** 某区域的这个预设有没有实测映射（只有国内有）。 */
+function presetObservedFor(id, region) {
+  if (region !== 'cn') return null;
+  return PRESET_OBSERVED_CN.get(id) ?? null;
+}
+
+function isPresetModelId(id) {
+  return PRESET_MODEL_IDS.has(id);
 }
 
 // 照抄 selectCliModels：白名单 = agents 里 name==='cli' 的 models 数组
@@ -1662,10 +1967,135 @@ function activePromotionFor(modelId, promotions) {
   return null;
 }
 
+/**
+ * 目录条目的**形状适配**。
+ *
+ * 目录可能来自两个地方，结构不同：
+ *  ① 代理自己拉 `/v2/enterprises/personal/models` → 几乎就是上游原始 JSON
+ *     · contextWindow: { defaultLength, supportedLengths }
+ *     · credits: "x0.11 credits"   （字符串）
+ *     · maxOutputTokens / maxInputTokens / maxAllowedSize / tags
+ *  ② 上游 `fetchModels()` → 已被 `parseUpstreamModel()` 归一化
+ *     · contextWindow: 300000      （**数字**）
+ *     · creditMultiplier: 0.11     （**已解析的数字**）
+ *     · maxTokens / supportsToolCall / reasoning{...}
+ *     · 没有 tags、没有 credits 字符串
+ *
+ * 早先 `modelList()` 只认 ①，切到 ② 之后上下文长度全变 0、倍率全变空 ——
+ * 用户看到的是「模型列表里价格和窗口都没了」。所以统一在这里读。
+ */
+function catalogView(m) {
+  const cw = m?.contextWindow;
+  const cwObj = cw && typeof cw === 'object' ? cw : null;
+  const cwNum = typeof cw === 'number' && Number.isFinite(cw) ? cw : 0;
+  const supported = Array.isArray(cwObj?.supportedLengths) ? cwObj.supportedLengths : [];
+  const defaults = cwObj?.defaultLength ?? 0;
+  const ctx = Math.max(
+    0,
+    m?.maxInputTokens ?? 0,
+    m?.maxAllowedSize ?? 0,
+    cwNum,
+    defaults,
+    ...supported,
+  ) || 0;
+
+  // 倍率：归一化形状已解析好，原始形状要从 "x0.11 credits" 里抠
+  const mult = typeof m?.creditMultiplier === 'number'
+    ? m.creditMultiplier
+    : parseCreditMultiplier(m?.credits);
+
+  const tags = Array.isArray(m?.tags) ? m.tags : [];
+  const reasoning = m?.reasoning;
+
+  return {
+    ctx,
+    contextDefault: cwObj?.defaultLength ?? (cwNum || ctx),
+    supported,
+    mult,
+    tags,
+    isMedia: tags.some((t) => MEDIA_TAGS.includes(t)),
+    maxOutput: m?.maxOutputTokens ?? m?.maxTokens ?? null,
+    credits: m?.credits ?? null,
+    supportsImages: m?.supportsImages ?? false,
+    // 归一化形状里没有 supportsReasoning 字段，用 reasoning 块是否存在代替
+    supportsReasoning: m?.supportsReasoning ?? (reasoning !== undefined),
+    reasoningEfforts: reasoning?.supportedEfforts ?? null,
+    reasoningDefault: reasoning?.defaultEffort ?? null,
+    canDisableThinking: reasoning?.canDisableThinking === true,
+  };
+}
+
 // 拉目录并按插件规则筛选。这是权威清单 —— 和 DSH 里看到的一致。
 async function refreshModelIds(region = 'cn') {
+  const st = modelState[region] ?? modelState.cn;
+
+  /** 把一份选好的清单写进 modelState，并打日志。 */
+  const applyCatalog = (selected, promotions) => {
+    if (!selected?.length) return false;
+    st.catalog = selected;
+    st.ids = new Set(selected.map((m) => m.id));
+    // 促销和模型清单在**同一个响应**里，不额外发请求。
+    // 存原始（已解析成内部形状），用的时候再按时间窗口筛。
+    st.promotions = promotions;
+    const media = selected.filter((m) => catalogView(m).isMedia);
+    const chat = selected.filter((m) => !media.includes(m));
+    log(`[${region}] 已同步 ${selected.length} 个模型（chat ${chat.length} / 媒体 ${media.length}）：`);
+    log('  ' + chat.map((m) => m.id).join(', '));
+    if (media.length) log('  [媒体] ' + media.map((m) => m.id).join(', '));
+    // 倍率是「选哪个模型」的关键信息，启动时就记下来，省得用户猜
+    const rates = chat
+      .map((m) => ({ id: m.id, mult: catalogView(m).mult }))
+      .filter((x) => x.mult !== undefined)
+      .sort((a, b) => a.mult - b.mult);
+    if (rates.length) {
+      log(`  倍率：${rates.map((r) => `${r.id}=${creditMultiplierLabel(r.mult)}`).join('  ')}`);
+    }
+    const active = st.promotions.filter((p) => isPromotionActive(p));
+    if (st.promotions.length) {
+      log(`  促销：${st.promotions.length} 条，其中生效 ${active.length} 条` +
+        (active.length ? `（${active.map((p) => `${p.label}:${p.modelIds.join('/')}`).join('，')}）` : ''));
+    }
+    return true;
+  };
+
+  /** 从上游给每个模型挂的 `promos` 数组里还原出促销表（按 id 去重）。 */
+  const promosFromModels = (models) => {
+    const seen = new Map();
+    for (const m of models) {
+      for (const p of Array.isArray(m?.promos) ? m.promos : []) {
+        if (p && typeof p === 'object' && typeof p.id === 'string' && !seen.has(p.id)) seen.set(p.id, p);
+      }
+    }
+    return parsePromotions([...seen.values()]);
+  };
+
   try {
     const cred = await getCred(region);
+
+    // ① 优先走上游的 fetchModels。
+    //
+    // ⚠️ 这不是「更省事」，是**国际站唯一正确的读法**：
+    //    · 两区都读 `/v3/config`（官方 App 用的那份文档）；
+    //    · 国际站要分别用 CLI UA 和 App UA 各读一次再合并 —— 两份文档不是
+    //      超集关系，只读一份就会丢掉整批模型（fast-model / balanced-model /
+    //      primary-model / hy4-preview 只在 CLI 那份里）。
+    //    早先代理自己只打 `/v2/enterprises/personal/models`（国内站专用端点），
+    //    国际站恒定 HTTP 404 → 全程吃内置快照，用户拿不到实时目录和促销。
+    if (typeof upstream.fetchModels === 'function') {
+      try {
+        const r = await upstream.fetchModels(cred);
+        const selected = Array.isArray(r?.models) ? r.models : [];
+        if (r?.degraded) {
+          log(`[${region}] 目录降级：缺 ${r.degraded.missing}，用 ${r.degraded.used} 顶上`);
+        }
+        if (applyCatalog(selected, promosFromModels(selected))) return true;
+        log(`[${region}] 上游 fetchModels 返回空清单`);
+      } catch (e) {
+        log(`[${region}] 上游 fetchModels 失败，改用自己的目录请求：${whyFetchFailed(e)}`);
+      }
+    }
+
+    // ② 兜底：自己的实现（历史行为，主要服务国内站）。
     const base = chatBaseOf(cred);
     const res = await fetch(`${base}${MODELS_CATALOG_PATH}`, {
       headers: catalogHeaders(cred), // 用 PRODUCT_UA，不是 CLIENT_UA
@@ -1682,33 +2112,7 @@ async function refreshModelIds(region = 'cn') {
     }
     const data = j.data ?? {};
     const selected = selectCliModels(data.models, data.agents);
-    if (selected.length) {
-      const st = modelState[region] ?? modelState.cn;
-      st.catalog = selected;
-      st.ids = new Set(selected.map((m) => m.id));
-      // 促销和模型清单在**同一个响应**里，不额外发请求。
-      // 存原始（已解析成内部形状），用的时候再按时间窗口筛。
-      st.promotions = parsePromotions(data.modelPromotions);
-      const media = selected.filter((m) => (m.tags ?? []).some((t) => MEDIA_TAGS.includes(t)));
-      const chat = selected.filter((m) => !media.includes(m));
-      log(`[${region}] 已同步 ${selected.length} 个模型（chat ${chat.length} / 媒体 ${media.length}）：`);
-      log('  ' + chat.map((m) => m.id).join(', '));
-      if (media.length) log('  [媒体] ' + media.map((m) => m.id).join(', '));
-      // 倍率是「选哪个模型」的关键信息，启动时就记下来，省得用户猜
-      const rates = chat
-        .map((m) => ({ id: m.id, mult: parseCreditMultiplier(m.credits) }))
-        .filter((x) => x.mult !== undefined)
-        .sort((a, b) => a.mult - b.mult);
-      if (rates.length) {
-        log(`  倍率：${rates.map((r) => `${r.id}=${creditMultiplierLabel(r.mult)}`).join('  ')}`);
-      }
-      const active = st.promotions.filter((p) => isPromotionActive(p));
-      if (st.promotions.length) {
-        log(`  促销：${st.promotions.length} 条，其中生效 ${active.length} 条` +
-          (active.length ? `（${active.map((p) => `${p.label}:${p.modelIds.join('/')}`).join('，')}）` : ''));
-      }
-      return true;
-    }
+    if (applyCatalog(selected, parsePromotions(data.modelPromotions))) return true;
     log('目录解析为空，退回该区域内置常量');
   } catch (e) {
     log(`模型目录异常：${whyFetchFailed(e)}`);
@@ -1815,7 +2219,9 @@ const APP_VERSION = PRODUCT_UA.match(/WorkBuddy\/([^\s]+)/u)?.[1] ?? '5.8.3';
 const CN_BILLING_BASE = 'https://www.codebuddy.cn';
 
 function originReferer(cred) {
-  return isGlobalDomain(cred?.domain) ? GLOBAL_CHAT_BASE : CN_BILLING_BASE;
+  // 与上游 originReferer()（host-heartbeat-*.js @5060）一致：
+  //   global → globalBase(cred.domain)，cn → CN_BILLING_BASE
+  return isGlobalDomain(cred?.domain) ? globalBaseOf(cred?.domain) : CN_BILLING_BASE;
 }
 
 /** 每个上游请求共享的 header */
@@ -2256,46 +2662,53 @@ function modelList(region = 'cn') {
   // 有目录元数据就用真实的（已按插件规则筛选）
   if (catalog?.length) {
     const data = catalog.map((m) => {
-      // 上游目录里同一个模型有两套上限字段：
-      //   contextWindow = { defaultLength: 300000, supportedLengths: [300000, 600000, 1000000] }
-      //   maxInputTokens / maxAllowedSize = 真实最大窗口（如 1000000）
-      // 客户端下拉框要展示"能力上限"，所以优先取最大值，而不是 defaultLength。
-      const cw = m.contextWindow;
-      const supported = Array.isArray(cw?.supportedLengths) ? cw.supportedLengths : [];
-      const ctx = Math.max(
-        0,
-        ...[m.maxInputTokens ?? 0, m.maxAllowedSize ?? 0, cw?.defaultLength ?? 0, ...supported],
-      ) || 0;
-      const isMedia = (m.tags ?? []).some((t) => MEDIA_TAGS.includes(t));
-      // 积分倍率：同一次对话，kimi-k3-1（×1.62）花的是 deepseek-v4.1-flash
-      // （×0.11）的 15 倍。这是「选哪个模型」最该看的一个数。
-      const mult = parseCreditMultiplier(m.credits);
+      // 条目形状可能是上游原始 JSON，也可能是 `fetchModels()` 归一化后的 ——
+      // 统一由 catalogView() 抹平（细节见它的注释）。
+      const v = catalogView(m);
       const promo = activePromotionFor(m.id, modelState[region]?.promotions);
       // 促销生效时给一个「实际会扣多少」：折后倍率优先，拿不到就用原倍率
-      const effective = (promo && typeof promo.multiplier === 'number') ? promo.multiplier : mult;
+      const effective = (promo && typeof promo.multiplier === 'number') ? promo.multiplier : v.mult;
+      const isPreset = isPresetModelId(m.id);
+      const presetIdx = isPreset ? (PRESET_ORDER.get(m.id) ?? 99) : -1;
       return {
         id: m.id,
         object: 'model',
         created: Math.floor(Date.now() / 1000),
         owned_by: 'workbuddy',
-        name: m.name ?? m.id,
+        // 档位预设加序号徽章 —— VS Code 的下拉框按 name 排序（实测
+        // localeCompare），光靠「返回顺序置顶」在 UI 上无效。
+        // `①` 实测能稳定排在 ASCII 模型名之前，是唯一可靠的办法。
+        name: isPreset
+          ? `${PRESET_BADGES[Math.min(presetIdx, PRESET_BADGES.length - 1)]} ${m.name ?? m.id}`
+          : (m.name ?? m.id),
         // 非标准字段：客户端会忽略，方便调试和生成配置
-        context_length: ctx,
-        context_default: cw?.defaultLength ?? ctx,
-        context_supported: supported,
-        max_output_tokens: m.maxOutputTokens ?? null,
-        supports_images: m.supportsImages ?? false,
-        supports_tool_call: m.supportsToolCall ?? true,
-        supports_reasoning: m.supportsReasoning ?? false,
+        context_length: v.ctx,
+        context_default: v.contextDefault,
+        context_supported: v.supported,
+        max_output_tokens: v.maxOutput,
+        supports_images: v.supportsImages,
+        supports_tool_call: v.supportsToolCall ?? true,
+        supports_reasoning: v.supportsReasoning,
         // 思考档位（照抄上游目录的 reasoning 块，供客户端决定传什么 effort）
-        reasoning_effort_supported: m.reasoning?.supportedEfforts ?? null,
-        reasoning_effort_default: m.reasoning?.defaultEffort ?? null,
-        can_disable_thinking: m.reasoning?.canDisableThinking === true,
-        credits: m.credits ?? null,
+        reasoning_effort_supported: v.reasoningEfforts,
+        reasoning_effort_default: v.reasoningDefault,
+        can_disable_thinking: v.canDisableThinking,
+        credits: v.credits,
         // ── 积分倍率（1.0.6 起）──────────────────────────────────────
         // credit_multiplier 是解析好的数字（0 = 免费），拿不到就是 null
-        credit_multiplier: typeof mult === 'number' ? mult : null,
-        credit_multiplier_label: creditMultiplierLabel(mult),
+        // ⚠️ 档位预设的这个数是「档位名义价」，不是真实计费（见 PRESET_MODEL_IDS
+        //    上方注释）。客户端展示时必须配合 is_preset 提示。
+        credit_multiplier: typeof v.mult === 'number' ? v.mult : null,
+        credit_multiplier_label: creditMultiplierLabel(v.mult),
+        // 档位预设标记：客户端据此加「由服务端决定实际模型」的说明
+        ...(isPreset
+          ? {
+            is_preset: true,
+            ...(presetObservedFor(m.id, region)
+              ? { preset_observed: presetObservedFor(m.id, region) }
+              : {}),
+          }
+          : {}),
         // 有生效中的促销时，把「实际扣多少」也带上（仅前端展示用）
         ...(promo
           ? {
@@ -2310,26 +2723,71 @@ function modelList(region = 'cn') {
             effective_credit_multiplier_label: creditMultiplierLabel(effective),
           }
           : {}),
-        tags: m.tags ?? [],
-        is_media: isMedia,
+        tags: v.tags,
+        is_media: v.isMedia,
         verified: modelState[region]?.verified
           ? modelState[region].verified.has(m.id)
           : null,
       };
     });
+
+    // 档位预设置顶。返回顺序本身也排（客户端若尊重顺序就更直接；
+    // 若按 name 排则由上面的序号徽章兜底）。
+    data.sort((a, b) => {
+      const pa = isPresetModelId(a.id) ? (PRESET_ORDER.get(a.id) ?? 99) : 1000;
+      const pb = isPresetModelId(b.id) ? (PRESET_ORDER.get(b.id) ?? 99) : 1000;
+      return pa - pb; // 稳定排序：同分保持目录原顺序
+    });
+
     return { object: 'list', data };
   }
 
+  // 目录拉不到 → 用上游常量兜底。
+  //
+  // ⚠️ 这些常量是**真实**的模型快照（上游在 2026-12-10 通过 fetchModels 重读过），
+  //    不是编造的 —— 国际站确实有 gpt-6.2-astra / gemini-4-hydrogen / grok-4.7
+  //    这类模型（2026-12-12 向用户确认过）。
+  //
+  //    但它是**不完整**的：上游注释明确说快照会 drift（旧的模型可能已下线，
+  //    新的没收录）。所以：
+  //      · 只在目录真的拉不到时用它（登录失败 / 跨区 token / 网络问题）
+  //      · 日志里明确标出来，排查时一眼知道「当前用的是快照不是实时目录」
+  //      · 目录一旦恢复，立刻换成实时数据（ensureCatalog 会覆盖 st.catalog）
   const ids = [...knownModelIds(region)];
-  const list = ids.length ? ids : ['deepseek-v4-flash'];
+  // ⚠️ 兜底单模型必须按区域给：早先两区都写 'deepseek-v4-flash'，
+  //    国际站没有这个 id，会直接 11102 报错。
+  const lastResort = region === 'global' ? 'hy4flash-free' : 'deepseek-v4-flash';
+  const list = ids.length ? ids : [lastResort];
+  log(`[${region}] 模型目录未就绪，用内置快照兜底（${list.length} 个，可能已过期）`);
+  // 兜底路径也用同一套预设置顶规则（快照里同样有 fast-model / balanced-model …）
+  const ordered = [...list].sort((a, b) => {
+    const pa = isPresetModelId(a) ? (PRESET_ORDER.get(a) ?? 99) : 1000;
+    const pb = isPresetModelId(b) ? (PRESET_ORDER.get(b) ?? 99) : 1000;
+    return pa - pb;
+  });
   return {
     object: 'list',
-    data: list.map((id) => ({
-      id,
-      object: 'model',
-      created: Math.floor(Date.now() / 1000),
-      owned_by: 'workbuddy',
-    })),
+    data: ordered.map((id) => {
+      const isPreset = isPresetModelId(id);
+      const presetIdx = isPreset ? (PRESET_ORDER.get(id) ?? 99) : -1;
+      return {
+        id,
+        object: 'model',
+        created: Math.floor(Date.now() / 1000),
+        owned_by: 'workbuddy',
+        ...(isPreset
+          ? {
+            name: `${PRESET_BADGES[Math.min(presetIdx, PRESET_BADGES.length - 1)]} ${id}`,
+            is_preset: true,
+            ...(presetObservedFor(id, region)
+              ? { preset_observed: presetObservedFor(id, region) }
+              : {}),
+          }
+          : {}),
+        // 标记「这条来自快照」，客户端/排查时能区分
+        from_fallback: true,
+      };
+    }),
   };
 }
 
@@ -2354,23 +2812,37 @@ const server = http.createServer(async (req, res) => {
 
   try {
     // 健康检查
+    //   /health           → 两个区域各报一份（与 /accounts 默认全区一致）
+    //   /health?region=cn → 只看国内
     if (p === '/health' || p === '/') {
       const actualPort = server.address()?.port ?? PORT;
+      const only = explicitRegion(u);
+      const regions = only ? [only] : REGIONS;
+      const byRegion = {};
       let info = { ok: true, port: actualPort };
-      try {
-        const cred = await getCred('cn');
-        info = { ...info, region: 'cn', domain: cred.domain, signedIn: true };
-      } catch (e) {
-        info = { ...info, signedIn: false, error: String(e?.message || e) };
+      for (const r of regions) {
+        const one = {};
+        try {
+          const cred = await getCred(r);
+          Object.assign(one, { region: r, domain: cred.domain, signedIn: true });
+        } catch (e) {
+          Object.assign(one, { region: r, signedIn: false, error: String(e?.message || e) });
+        }
+        try {
+          const accts = await listAccounts(r);
+          one.accounts = accts.length;
+          one.accountNames = accts.map((a) => a.accountName);
+          const used = pool[r]?.lastUsed && accts.find((a) => a.id === pool[r].lastUsed);
+          if (used) one.lastUsedAccount = used.accountName;
+        } catch { /* ignore */ }
+        byRegion[r] = one;
       }
-      // 账号池概况
-      try {
-        const accts = await listAccounts('cn');
-        info.accounts = accts.length;
-        info.accountNames = accts.map((a) => a.accountName);
-        const used = pool.cn.lastUsed && accts.find((a) => a.id === pool.cn.lastUsed);
-        if (used) info.lastUsedAccount = used.accountName;
-      } catch { /* ignore */ }
+      if (only) {
+        // 单区请求：保持老形状（顶层字段就是该区的）
+        info = { ...info, ...byRegion[only] };
+      } else {
+        info = { ...info, regions: REGIONS, byRegion };
+      }
       return send(res, 200, info);
     }
 
@@ -2413,18 +2885,36 @@ const server = http.createServer(async (req, res) => {
 
     // 账号列表
     //   ?credits=1  顺手把每个账号的剩余积分一起带上（并行请求，单个失败不影响其它）
+    //   ?all=1      合并 cn + global 两个区域，每条带 `region` 字段（issue #1）
     if (p === '/accounts' && req.method === 'GET') {
-      const region = u.searchParams.get('region') === 'global' ? 'global' : 'cn';
+      const all = wantsAllRegions(u);
+      const regions = all ? REGIONS : [(explicitRegion(u) || 'cn')];
+      const region = all ? 'all' : regions[0];
       const withCredits = u.searchParams.get('credits') === '1';
-      const list = await requireAccounts(res, region);
+
+      const list = all ? await listAccountsMulti(REGIONS) : await requireAccounts(res, region);
       if (!list) return;
-      const current = await pickCurrentAccount(region, list).catch(() => null);
+
+      // current / lastUsed 是按区域的概念；合并时每个账号标自己的 isCurrent
+      const currentByRegion = new Map();
+      if (!all) {
+        const cur = await pickCurrentAccount(region, list).catch(() => null);
+        if (cur) currentByRegion.set(region, cur.id);
+      } else {
+        for (const r of REGIONS) {
+          try {
+            const sub = list.filter((a) => a.region === r);
+            const cur = await pickCurrentAccount(r, sub).catch(() => null);
+            if (cur) currentByRegion.set(r, cur.id);
+          } catch { /* ignore */ }
+        }
+      }
 
       // 积分是「锦上添花」：任何账号读失败都只记 null，绝不让 /accounts 整个 500
       const creditMap = new Map();
       if (withCredits && list.length) {
         const results = await Promise.allSettled(
-          list.map((a) => creditsFor(a.id, region))
+          list.map((a) => creditsFor(a.id, a.region || region))
         );
         results.forEach((r, i) => {
           if (r.status === 'fulfilled') creditMap.set(list[i].id, r.value);
@@ -2434,25 +2924,33 @@ const server = http.createServer(async (req, res) => {
 
       return send(res, 200, {
         region,
+        ...(all ? { regions: REGIONS } : {}),
         count: list.length,
         strategy: '默认用当前账号（与插件一致）；请求里的模型 id 带 @<accountId>| 前缀可锁定账号；失败才顺延到其它账号',
-        current: current ? { id: current.id, name: current.accountName } : null,
-        lastUsed: pool[region].lastUsed,
+        current: all ? null : (() => {
+          const id = currentByRegion.get(region);
+          const hit = id ? list.find((a) => a.id === id) : null;
+          return hit ? { id: hit.id, name: hit.accountName } : null;
+        })(),
+        lastUsed: all ? null : pool[region].lastUsed,
         accounts: list.map((a, i) => {
           const c = creditMap.get(a.id);
+          const aRegion = a.region || region;
           return {
             index: i + 1,
             id: a.id,
             name: a.accountName,
+            // 合并模式下客户端必须知道每条属于哪个区域，否则请求会发错地方
+            region: aRegion,
             domain: a.domain,
             source: a.source,
             desktopSelected: a.selected === true,
-            isCurrent: a.id === current?.id,
+            isCurrent: currentByRegion.get(aRegion) === a.id,
             tokenExpiresAt: a.tokenExpiresAtMs ? new Date(a.tokenExpiresAtMs).toISOString() : null,
-            isLastUsed: a.id === pool[region].lastUsed,
+            isLastUsed: a.id === pool[aRegion].lastUsed,
             // 冷却中（近期刚失败过，暂时轮到别的账号顶上）。
             // 只在内存里，是本进程观察到的瞬时状态，不代表上游永久状态。
-            cooldownSec: cooldownRemainingSec(region, a.id),
+            cooldownSec: cooldownRemainingSec(aRegion, a.id),
             ...(withCredits
               ? {
                   credits: c ? c.total : null,
@@ -2472,13 +2970,21 @@ const server = http.createServer(async (req, res) => {
     // 查某个账号的剩余积分（含套餐明细）
     //   GET /credits?id=<accountId>&region=cn&force=1
     //   不传 id 时用「当前账号」
+    //
+    // ⚠️ 不传 region 且传了 id 时，**按账号 id 反查区域**（issue #1）。
+    //    早先直接按 cn 查，国际账号必然 404 —— 而客户端只知道自己选了哪个
+    //    账号的模型，不一定知道它在哪个区域。
     if (p === '/credits' && req.method === 'GET') {
-      const region = u.searchParams.get('region') === 'global' ? 'global' : 'cn';
       const force = u.searchParams.get('force') === '1';
       let accountId = (u.searchParams.get('id') || '').trim();
       let accountName = null;
 
       try {
+        let region = explicitRegion(u);
+        if (!region) {
+          // 没显式指定：有 id 就按 id 反查，否则退回 cn（保持旧行为）
+          region = (accountId ? await regionOfAccountId(accountId) : null) || 'cn';
+        }
         const list = await listAccounts(region);
         if (!list.length) {
           return send(res, 404, { error: { message: '还没有任何账号，请先登录' } });
@@ -2506,45 +3012,97 @@ const server = http.createServer(async (req, res) => {
 
     // 每日签到：查今日状态
     //   GET /checkin/status?region=cn → 每个账号 { checkedIn, streakDays, todayCredit }
+    //   ?all=1 → 两个区域合并（issue #1：国际账号也要能参与）
+    //
+    // ⚠️ 默认（不传 region、不传 all）必须查**全部区域**，与 /accounts 的默认
+    //    行为保持一致。早先默认 `|| 'cn'` 会让任何不显式带 ?all=1 的调用方
+    //    静默看不到国际账号（账号在列表里却查不到签到状态，用户会以为没登录）。
+    //    只有显式 ?region=cn / ?region=global 才收窄到单区。
     if (p === '/checkin/status' && req.method === 'GET') {
-      const region = u.searchParams.get('region') === 'global' ? 'global' : 'cn';
-      const list = await requireAccounts(res, region);
-      if (!list) return;
-      const accounts = await Promise.all(list.map(async (a) => {
-        const st = await checkinStatusFor(a.id, region)
-          .catch((e) => ({ ok: false, error: 'EXCEPTION', message: String(e?.message || e) }));
-        return { id: a.id, name: a.accountName, ...st };
-      }));
-      return send(res, 200, { ok: true, region, accounts });
+      const only = explicitRegion(u);
+      const all = wantsAllRegions(u) || !only;
+      const regions = all ? REGIONS : [only];
+      const accounts = [];
+      for (const r of regions) {
+        let list = [];
+        try { list = await listAccounts(r); } catch { continue; }
+        const sub = await Promise.all(list.map(async (a) => {
+          const st = await checkinStatusFor(a.id, r)
+            .catch((e) => ({ ok: false, error: 'EXCEPTION', message: String(e?.message || e) }));
+          return { id: a.id, name: a.accountName, region: r, ...st };
+        }));
+        accounts.push(...sub);
+      }
+      return send(res, 200, {
+        ok: true,
+        region: all ? 'all' : regions[0],
+        ...(all ? { regions: REGIONS } : {}),
+        accounts,
+      });
     }
 
     // 每日签到：执行（幂等，已签返回 ALREADY）
-    //   POST /checkin  { ids?: string[] } → 逐账号 { result, credit, status }
+    //   POST /checkin  { ids?: string[], all?: true } → 逐账号 { result, credit, status }
+    //
+    // ⚠️ 传了 ids 但没传 __region 时，按 ids 里的账号反查区域（issue #1）。
+    //    这样扩展侧「只签到这个账号」就不用自己判断它在哪个区域。
     if (p === '/checkin' && req.method === 'POST') {
       let body = {};
       try {
         const raw = await readBody(req);
         if (raw) body = JSON.parse(raw);
       } catch { /* 允许空 body = 全部账号 */ }
-      const region = body.__region === 'global' ? 'global' : 'cn';
       const ids = Array.isArray(body.ids) && body.ids.length ? body.ids : null;
 
-      const list = await requireAccounts(res, region);
-      if (!list) return;
-      const targets = ids ? list.filter((a) => ids.includes(a.id)) : list;
+      // 决定要处理哪些区域
+      //
+      // ⚠️ 兜底必须是 REGIONS（两区），不是 ['cn']。理由同上：账号池默认是全区的，
+      //    签到也得是全区，否则国际账号永远签不上。
+      let regions;
+      if (body.__region === 'global') regions = ['global'];
+      else if (body.__region === 'cn') regions = ['cn'];
+      else if (body.all === true) regions = REGIONS;
+      else if (ids) {
+        // 按 id 反查（可能跨区域）——先全部查出来，再各自归属
+        regions = REGIONS;
+      } else {
+        regions = REGIONS;
+      }
 
-      const results = await Promise.all(targets.map(async (a) => {
-        try {
-          const r = await checkinFor(a.id, region);
-          if (r.result === 'CLAIMED' || r.result === 'ALREADY') clearCreditsCache(a.id, region);
-          return { id: a.id, name: a.accountName, ...r };
-        } catch (e) {
-          return { id: a.id, name: a.accountName, result: 'ERROR', message: `异常：${e?.message || e}` };
+      const results = [];
+      for (const region of regions) {
+        let list = [];
+        try { list = await listAccounts(region); } catch { continue; }
+        if (ids && regions.length > 1) {
+          // 跨区域 + 指定 ids：只处理确实属于这个区域的那些
+          const sub = list.filter((a) => ids.includes(a.id));
+          if (!sub.length) continue;
+          list = sub;
         }
-      }));
+        if (!list.length) continue;
+        const targets = ids ? list.filter((a) => ids.includes(a.id)) : list;
+        const sub = await Promise.all(targets.map(async (a) => {
+          try {
+            const r = await checkinFor(a.id, region);
+            if (r.result === 'CLAIMED' || r.result === 'ALREADY') clearCreditsCache(a.id, region);
+            return { id: a.id, name: a.accountName, region, ...r };
+          } catch (e) {
+            return { id: a.id, name: a.accountName, region, result: 'ERROR', message: `异常：${e?.message || e}` };
+          }
+        }));
+        results.push(...sub);
+      }
 
-      log(`签到：${results.map((r) => `${r.name}:${r.result}`).join('  ') || '(没有账号)'}`);
-      return send(res, 200, { ok: true, region, at: new Date().toISOString(), results });
+      if (!results.length) {
+        return send(res, 404, { error: { message: '还没有任何账号，请先登录' } });
+      }
+      log(`签到：${results.map((r) => `${r.name}:${r.result}`).join('  ')}`);
+      return send(res, 200, {
+        ok: true,
+        region: regions.length > 1 ? 'all' : regions[0],
+        at: new Date().toISOString(),
+        results,
+      });
     }
 
     // 补齐旧 vault 里的账号（启动时已自动跑一次，这个端点用于手动重试）
@@ -2557,6 +3115,9 @@ const server = http.createServer(async (req, res) => {
     // 手动切换当前账号（内存态；不落盘，重启代理后回到桌面端选中的那个）
     //   POST { "id": "<accountId>", "region": "cn" }  指定账号
     //   POST { "id": "", "region": "cn" }             清除，回到默认
+    //
+    // ⚠️ 不传 region 时按 id 反查区域（issue #1）—— 扩展侧只知道账号 id，
+    //    不一定知道它在国内还是国际。早先默认 cn，国际账号必然 404。
     if (p === '/accounts/select' && req.method === 'POST') {
       let body;
       try {
@@ -2564,8 +3125,11 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return send(res, 400, { error: { message: 'invalid JSON body' } });
       }
-      const region = body.region === 'global' ? 'global' : 'cn';
       const id = typeof body.id === 'string' ? body.id.trim() : '';
+      let region = body.region === 'global' ? 'global' : (body.region === 'cn' ? 'cn' : null);
+      if (!region) {
+        region = (id ? await regionOfAccountId(id) : null) || 'cn';
+      }
 
       if (id === '') {
         stores[region].setRotatedAccount(undefined);
@@ -2585,7 +3149,7 @@ const server = http.createServer(async (req, res) => {
 
       stores[region].setRotatedAccount(id);
       clearCreditsCache(id, region);
-      log(`已切换到账号「${hit.accountName}」`);
+      log(`已切换到账号「${hit.accountName}」（${region}）`);
       return send(res, 200, { ok: true, region, current: { id: hit.id, name: hit.accountName } });
     }
 
@@ -2629,25 +3193,52 @@ const server = http.createServer(async (req, res) => {
 
     // 模型列表（客户端启动时会探测）
     //   ?perAccount=1 → 按账号展开：同一模型 × 每个账号各一条，id 形如 @<accountId>|<model>
+    //   ?all=1        → 合并 cn + global（issue #1：国际账号的模型也要出现在下拉框）
     if ((p === '/v1/models' || p === '/models') && req.method === 'GET') {
-      const region = u.searchParams.get('region') === 'global' ? 'global' : 'cn';
+      const all = wantsAllRegions(u);
+      const regions = all ? REGIONS : [(explicitRegion(u) || 'cn')];
+      const region = all ? 'all' : regions[0];
+
       // 目录是 listen 之后才异步拉的。客户端可能在 READY 后几毫秒就来问，
       // 这时先等目录（最多 6 秒），别把兜底表发出去。
-      if (!modelState[region]?.catalog) {
-        await Promise.race([
-          ensureCatalog(region),
-          new Promise((r) => setTimeout(r, 6000)),
-        ]);
+      for (const r of regions) {
+        if (!modelState[r]?.catalog) {
+          await Promise.race([
+            ensureCatalog(r),
+            new Promise((res2) => setTimeout(res2, 6000)),
+          ]);
+        }
       }
-      const base = modelList(region);
+
+      // 合并各区域的模型列表（按 id 去重，保留第一个）
+      let base;
+      if (all) {
+        const merged = [];
+        const seenIds = new Set();
+        for (const r of regions) {
+          const st = modelState[r];
+          if (!st?.catalog) continue;
+          for (const m of modelList(r).data) {
+            if (seenIds.has(m.id)) continue;   // cn / global 的模型 id 基本不重叠，这里只做防御
+            seenIds.add(m.id);
+            merged.push(m);
+          }
+        }
+        base = { object: 'list', data: merged };
+      } else {
+        base = modelList(region);
+      }
 
       if (u.searchParams.get('perAccount') !== '1') return send(res, 200, base);
 
-      let accts = [];
-      try {
-        accts = await listAccounts(region);
-      } catch { /* ignore */ }
-      const current = await pickCurrentAccount(region, accts).catch(() => null);
+      // 收集各区域的账号（合并模式要全部）
+      const acctEntries = [];
+      for (const r of regions) {
+        let list = [];
+        try { list = await listAccounts(r); } catch { /* ignore */ }
+        const cur = await pickCurrentAccount(r, list).catch(() => null);
+        for (const a of list) acctEntries.push({ acct: a, region: r, isCurrent: a.id === cur?.id });
+      }
 
       // ⚠️ 以前这里是 `if (accts.length <= 1)` 走一条「不展开」的捷径，
       //    直接把裸模型 id（如 `hy4std`）返回。后果很严重：
@@ -2663,18 +3254,29 @@ const server = http.createServer(async (req, res) => {
       //    现在：只要有账号就一律展开成带前缀的 id。单账号时前缀是冗余的，
       //    但「id 形态始终一致」远比省几个字节重要 —— 扩展侧、缓存、状态栏跟随
       //    全都依赖这个约定。
-      if (!accts.length) {
+      //
+      //    issue #1 补充：**合并模式下尤其不能走捷径**。两个区各只有 1 个账号是
+      //    很常见的情况，如果返回裸 id，客户端根本没法判断该发到哪个区域。
+      if (!acctEntries.length) {
         // 真的一个账号都没有：别返回裸模型（会让下拉框出现点下去就报错的项），
         // 给空列表，让扩展侧走「请先登录」的引导。
-        return send(res, 200, { ...base, data: [], accounts: [] });
+        return send(res, 200, { ...base, data: [], accounts: [], ...(all ? { regions } : {}) });
       }
 
       const data = [];
-      for (const a of accts) {
-        for (const m of base.data) {
+      // 每个区域的模型目录只算一次（modelList 内部会做不少 map，别在账号循环里重复调）
+      const modelsByRegion = new Map();
+      for (const r of regions) modelsByRegion.set(r, modelList(r).data);
+
+      for (const { acct: a, region: aRegion, isCurrent } of acctEntries) {
+        // 该账号所属区域的模型目录（合并模式下不能用 base.data，那是并集）
+        const regionModels = modelsByRegion.get(aRegion) || [];
+        for (const m of regionModels) {
           data.push({
             ...m,
-            id: encodeAccountModel(a.id, m.id),
+            // 带区域前缀：同 uin 在国内/国际站会算出相同 accountId，
+            // 不带区域就会产出重复 id（详见 ACCOUNT_MODEL_RE 上方注释）
+            id: encodeAccountModel(a.id, m.id, aRegion),
             base_id: m.id,
             // base_name = 不带账号后缀的干净模型名。
             // 客户端按账号分组时必须用它，否则会出现「模型 · 账号 · 账号」双写。
@@ -2682,18 +3284,21 @@ const server = http.createServer(async (req, res) => {
             name: `${m.name} · ${a.accountName}`,
             account_id: a.id,
             account_name: a.accountName,
-            account_current: a.id === current?.id,
+            account_region: aRegion,
+            account_current: isCurrent,
           });
         }
       }
       return send(res, 200, {
         ...base,
         data,
-        accounts: accts.map((a) => ({
+        ...(all ? { regions } : {}),
+        accounts: acctEntries.map(({ acct: a, region: aRegion, isCurrent }) => ({
           id: a.id,
           name: a.accountName,
+          region: aRegion,
           source: a.source,
-          current: a.id === current?.id,
+          current: isCurrent,
         })),
       });
     }
@@ -2722,7 +3327,28 @@ const server = http.createServer(async (req, res) => {
       catch { return send(res, 400, { error: { message: 'invalid JSON body' } }); }
 
       const wantStream = body.stream === true;
-      const region = body.__region === 'global' ? 'global' : 'cn';
+      // ⚠️ 区域判定优先级（issue #1）：
+      //   ⓪ 模型 id 带 `@<region>:<accountId>|` 前缀 → 直接用那个区域
+      //      （同 uin 两区同 id，只有前缀里的区域是可靠的）
+      //   ① 旧形态 `@<accountId>|` 前缀 → 按那个账号实际所属的区域反查
+      //   ② 显式 __region
+      //   ③ 默认 cn
+      let region = body.__region === 'global' ? 'global' : 'cn';
+      {
+        const parsed = parseAccountModel(body.model);
+        if (parsed?.region) {
+          if (parsed.region !== region) {
+            log(`按模型前缀区域路由到 ${parsed.region}（账号 ${parsed.accountId}）`);
+          }
+          region = parsed.region;
+        } else if (parsed?.accountId) {
+          const realRegion = await regionOfAccountId(parsed.accountId).catch(() => null);
+          if (realRegion && realRegion !== region) {
+            log(`按账号前缀路由到 ${realRegion}（账号 ${parsed.accountId}）`);
+            region = realRegion;
+          }
+        }
+      }
       delete body.__region;
       // 扩展侧「思考模式 = 停用」时带这个内部标记，意思是「别套默认档」。
       // 必须在这里删掉，绝不能发给上游（那是未知字段，可能触发 11128）。
@@ -2973,15 +3599,26 @@ server.listen(PORT, '127.0.0.1', async () => {
   }
 
   // 预热账号池（/v1/models?perAccount=1 依赖它，不能等到请求时才填）
+  //
+  // ⚠️ 必须**两个区都预热**：只预热 cn 时，global 池在 READY 后仍是冷的，
+  //    扩展第一次拉 /v1/models?perAccount=1 会拿到「只有国内账号」的列表
+  //    → 国际分组第一屏是空的（要等下一次刷新才出现）。
   let prewarmOk = false;
-  try {
-    const accts = await listAccounts('cn');
-    prewarmOk = accts.length > 0;
-    if (accts.length > 1) {
-      console.log(`  账号池 : ${accts.length} 个账号已就绪`);
+  let prewarmTotal = 0;
+  for (const r of ['cn', 'global']) {
+    try {
+      const accts = await listAccounts(r);
+      prewarmTotal += accts.length;
+      if (accts.length > 0) prewarmOk = true;
+      if (accts.length > 1) {
+        console.log(`  账号池 : [${r}] ${accts.length} 个账号已就绪`);
+      }
+    } catch (e) {
+      console.log(`  ⚠ 预热账号池失败（${r}）：${e?.message || e}`);
     }
-  } catch (e) {
-    console.log(`  ⚠ 预热账号池失败：${e?.message || e}`);
+  }
+  if (prewarmTotal > 1) {
+    console.log(`  账号池 : 共 ${prewarmTotal} 个账号（${REGIONS.join(' + ')}）`);
   }
 
   // 预热模型目录（同理：客户端 READY 后可能几毫秒就来问）

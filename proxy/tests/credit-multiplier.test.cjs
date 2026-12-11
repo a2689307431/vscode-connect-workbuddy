@@ -133,10 +133,10 @@ console.log('\n=== activePromotionFor ===');
 }
 
 // ── 扩展侧：展示逻辑 ──────────────────────────────────────────────
-console.log('\n=== 扩展侧 modelMultiplierLabel / modelRateHint ===');
+console.log('\n=== 扩展侧 modelRateHint（倍率已改为拼进模型名，这里只测 tooltip）===');
 const extSrc = fs.readFileSync('extension.js', 'utf8');
 const extCode = extSrc.slice(
-  extSrc.indexOf('function modelMultiplierLabel'),
+  extSrc.indexOf('function modelRateHint'),
   extSrc.indexOf('function createThinkingReporter'),
 );
 const extMod = { exports: {} };
@@ -147,20 +147,9 @@ function fmtDay(iso) {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('zh-CN');
 }
 ${extCode}
-module.exports = { modelMultiplierLabel, modelRateHint };
+module.exports = { modelRateHint };
 `)(extMod);
-const { modelMultiplierLabel, modelRateHint } = extMod.exports;
-
-ok('普通模型显示 ×0.11', modelMultiplierLabel({ credit_multiplier_label: '×0.11' }) === '×0.11');
-ok('免费模型显示「免费」', modelMultiplierLabel({ credit_multiplier_label: '免费' }) === '免费');
-ok('促销中显示折后价 + 标签',
-  modelMultiplierLabel({
-    credit_multiplier_label: '×0.11',
-    effective_credit_multiplier_label: '免费',
-    promotion: { label: '限时免费' },
-  }) === '免费（限时免费）');
-ok('老代理没字段 → 空串', modelMultiplierLabel({}) === '');
-ok('undefined → 空串', modelMultiplierLabel(undefined) === '');
+const { modelRateHint } = extMod.exports;
 
 const hintFree = modelRateHint({ credit_multiplier: 0, credits: 'x0.00' });
 ok('免费模型 tooltip 提到「不消耗积分」', /不消耗积分/.test(hintFree), hintFree);
@@ -181,6 +170,15 @@ ok('促销 tooltip 有结束时间', /2026/.test(hintPromo), hintPromo);
 ok('促销 tooltip 有说明文字', /每日赠送额度/.test(hintPromo), hintPromo);
 
 ok('无倍率信息 → 空串', modelRateHint({}) === '');
+
+const hintPreset = modelRateHint({
+  is_preset: true,
+  preset_observed: 'hy4-flash-free',
+  credit_multiplier: 0.15,
+});
+ok('预设 tooltip 说明是档位预设', /档位预设/.test(hintPreset), hintPreset);
+ok('预设 tooltip 带实测落地模型', /hy4-flash-free/.test(hintPreset));
+ok('落到免费模型时额外提示', /该模型本身免费/.test(hintPreset));
 
 console.log(`\n========== 通过 ${pass} / 失败 ${fail} ==========`);
 process.exit(fail ? 1 : 0);

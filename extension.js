@@ -387,7 +387,7 @@ function baseUrl() {
 
 // ⚠️ 代理的账号池按区域分开（vault/cn、vault/global），`/accounts` 等接口的
 // region 参数默认是 cn。早先这里所有调用都不传 region，结果**国际站账号
-// 在钱包里完全不存在**。所以统一走 REGIONS 把两边并起来。
+// 在钱包里完全不存在**（issue #1）。现在统一用 `?all=1` 合并两个区域。
 const REGIONS = ['cn', 'global'];
 const REGION_LABEL = { cn: '国内站', global: '国际站' };
 
@@ -395,8 +395,15 @@ function normRegion(r) {
   return r === 'global' ? 'global' : 'cn';
 }
 
-async function fetchAccounts(region = 'cn') {
-  return proxyJson('/accounts?region=' + normRegion(region));
+/**
+ * 严格版：只认 cn / global，其它（含 undefined / ''）返回 ''。
+ *
+ * 和 `normRegion()` 的区别：那个是「兜底成 cn」，适合「一定要有个区域」的场景；
+ * 这个是「没写就说没写」，适合读配置 —— 老配置里没有 `workbuddyRegion`
+ * 字段，硬补成 cn 会让过滤逻辑误判。
+ */
+function normRegionOrEmpty(r) {
+  return r === 'cn' || r === 'global' ? r : '';
 }
 
 /** 查剩余积分。不传 accountId 时用代理侧该区域的「当前账号」。 */
@@ -409,45 +416,44 @@ async function fetchCredits(accountId, force = false, region = 'cn') {
   return { ...j, region: j?.region || normRegion(region) };
 }
 
-/** 账号列表 + 每个账号的剩余积分（代理侧并行查询）。 */
-async function fetchAccountsWithCredits(region = 'cn') {
-  return proxyJson('/accounts?credits=1&region=' + normRegion(region), { timeout: 30_000 });
-}
-
 /**
- * 账号池：把两个区域的账号并成一张表，每条带上自己的 `region`。
- * 单个区域失败不影响另一个；两边都拿不到才抛错。
+ * 账号池：一次 `?all=1` 拿两个区域的账号，每条带自己的 `region`。
+ *
+ * ⚠️ 早先是并行发两次（cn + global）再合并。改成 all=1 的理由：
+ *   · 少一次 HTTP 往返（账号池是钱包/切换账号的必经之路）
+ *   · 两个区域的 `current` / `lastUsed` 由代理统一判定，不会出现
+ *     「客户端拼出来的 isCurrent 有两个」这种矛盾状态
+ *
+ * 代理是旧版（不认 all=1）时，只会返回 cn 的账号 —— 行为与以前一致，
+ * 不会报错，只是看不到国际账号。所以这里不需要探测代理版本。
  */
 async function fetchPool({ withCredits = false } = {}) {
-  const settled = await Promise.allSettled(
-    REGIONS.map((r) => (withCredits ? fetchAccountsWithCredits(r) : fetchAccounts(r)))
-  );
-  const accounts = [];
-  let firstError = null;
-  settled.forEach((res, i) => {
-    if (res.status === 'rejected') {
-      if (!firstError) firstError = res.reason;
-      return;
-    }
-    for (const a of res.value.accounts || []) accounts.push({ ...a, region: REGIONS[i] });
-  });
-  if (!accounts.length && firstError) throw firstError;
-  return accounts;
+  const q = new URLSearchParams();
+  q.set('all', '1');
+  if (withCredits) q.set('credits', '1');
+  const j = await proxyJson('/accounts?' + q.toString(), { timeout: withCredits ? 40_000 : 20_000 });
+  const accounts = Array.isArray(j.accounts) ? j.accounts : [];
+  // 老代理没有 region 字段 → 一律视为 cn
+  return accounts.map((a) => ({ ...a, region: normRegion(a.region) }));
 }
 
 // ── 每日签到 ──────────────────────────────────────────────────────
 // 逻辑放在代理里（和聊天共用同一份 token），这里只负责调用和展示。
-async function fetchCheckinStatus(region = 'cn') {
-  return proxyJson('/checkin/status?region=' + normRegion(region), { timeout: 30_000 });
+async function fetchCheckinStatus(region = null) {
+  // 不传区域 → 全区域（与账号池默认行为一致）。
+  // 早先默认 'cn'，导致「查这个国际账号的签到状态」会拿到国内的结果。
+  const qs = region ? '?region=' + normRegion(region) : '?all=1';
+  return proxyJson('/checkin/status' + qs, { timeout: 40_000 });
 }
 
 /** 两个区域的签到状态并成 Map(id → 状态)；拿不到就是空 Map。 */
 async function fetchCheckinMap() {
   const map = new Map();
-  const settled = await Promise.allSettled(REGIONS.map((r) => fetchCheckinStatus(r)));
-  for (const res of settled) {
-    if (res.status !== 'fulfilled') continue;
-    for (const a of res.value.accounts || []) map.set(a.id, a);
+  try {
+    const j = await proxyJson('/checkin/status?all=1', { timeout: 40_000 });
+    for (const a of j.accounts || []) map.set(a.id, a);
+  } catch (e) {
+    log('读取签到状态失败：' + (e?.message || e));
   }
   return map;
 }
@@ -667,17 +673,43 @@ let trackedRegion = 'cn';
 let poolSnapshot = { at: 0, accounts: [], total: null, partial: false, error: null };
 const POOL_TTL_MS = 60_000;
 
-/** 解析 `@<accountId>|<modelId>`；不是这个格式返回 null（裸模型名）。 */
-const ACCOUNT_MODEL_RE = /^@([0-9A-Za-z_-]{6,64})\|(.+)$/;
-function parseAccountModelId(id) {
-  const m = ACCOUNT_MODEL_RE.exec(String(id || ''));
-  return m ? { accountId: m[1], model: m[2] } : null;
+/** 解析 `@<region>:?<accountId>|<modelId>`；不是这个格式返回 null（裸模型名）。 */
+const ACCOUNT_MODEL_RE = /^@(?:([a-z]+):)?([0-9A-Za-z_-]{6,64})\|(.+)$/;
+
+/**
+ * 同一形态，但只要求出现在字符串**末尾**（前面可以带 `workbuddy/<组名>/`）。
+ * `state.vscdb` 的 `chat.currentLanguageModel.*` 存的是整串，用得上这个。
+ */
+const ACCOUNT_MODEL_SUFFIX_RE = /@(?:([a-z]+):)?([0-9A-Za-z_-]{6,64})\|(.+)$/;
+
+/** 把正则 match 数组转成统一结构（区域合法性只在这里判断一次）。 */
+function modelIdFromMatch(m) {
+  if (!m) return null;
+  // 区域只可能是 cn / global；其它值当作「没写区域」处理（旧代理的形态）
+  const region = m[1] === 'cn' || m[1] === 'global' ? m[1] : null;
+  return { region, accountId: m[2], model: m[3] };
 }
 
-/** 账号所在区域（从账号池快照里查；查不到就用当前跟踪的区域）。 */
-function regionOfAccount(accountId) {
-  const hit = poolSnapshot.accounts.find((a) => a.id === accountId);
-  return hit ? hit.region : trackedRegion;
+function parseAccountModelId(id) {
+  return modelIdFromMatch(ACCOUNT_MODEL_RE.exec(String(id || '')));
+}
+
+/**
+ * 账号所在区域。
+ * 优先用模型 id 前缀里的区域（同 uin 两区同 id 时，快照查到的那个不可靠）；
+ * 其次查账号池快照；最后退回当前跟踪的区域。
+ */
+function regionOfAccount(accountId, hintRegion = null) {
+  if (hintRegion === 'cn' || hintRegion === 'global') return hintRegion;
+  const hits = poolSnapshot.accounts.filter((a) => a.id === accountId);
+  if (hits.length === 1) return normRegion(hits[0].region);
+  if (hits.length > 1) {
+    // 同 id 跨区：快照无法区分，只能退回当前跟踪的区域（不要瞎猜另一个）
+    return hits.some((a) => normRegion(a.region) === trackedRegion)
+      ? trackedRegion
+      : normRegion(hits[0].region);
+  }
+  return trackedRegion;
 }
 
 /**
@@ -1018,13 +1050,20 @@ function readSelectedModels(context) {
         if (!row?.value) continue;
         const raw = String(row.value).trim();
         // 形如 workbuddy/WorkBuddy · 账号名/@<accountId>|<modelId>
-        const m = /@([0-9A-Za-z_-]{6,64})\|(.+)$/.exec(raw);
+        //   或 workbuddy/WorkBuddy · 国内 · 账号名/@<region>:<accountId>|<modelId>
+        const m = ACCOUNT_MODEL_SUFFIX_RE.exec(raw);
         if (!m) continue;
         const head = raw.slice(0, m.index);
         // 前缀必须是我们的 vendor，别的提供方（copilot/xxx 之类）直接跳过
         if (!/^workbuddy\//.test(head)) continue;
         const label = head.replace(/^[^/]*\/\s*WorkBuddy\s*·?\s*/, '').replace(/\/\s*$/, '').trim();
-        out.set(key, { accountId: m[1], model: m[2].trim(), label });
+        const picked = modelIdFromMatch(m);
+        out.set(key, {
+          region: picked.region,
+          accountId: picked.accountId,
+          model: picked.model.trim(),
+          label,
+        });
       }
     } finally {
       conn.close();
@@ -1061,7 +1100,9 @@ function pollSelectedModel(context) {
   selectedModelStamp = stamp;
 
   const now = readSelectedModels(context);
-  const sigOf = (v) => (v ? `${v.accountId}|${v.model}` : '');
+  // ⚠️ 区域必须进签名：同一 uin 在国内站/国际站是两个账号，但 accountId 相同，
+  //    只用 accountId 会认为「没变」而跳过跟随（issue #1）。
+  const sigOf = (v) => (v ? `${v.region || ''}:${v.accountId}|${v.model}` : '');
 
   // 找出这次真正变化的入口（可能有多个 key 同时被写，取第一个有内容的）
   //
@@ -1099,10 +1140,12 @@ function pollSelectedModel(context) {
   selectedModelSig = sig;
   if (!changed) return;
 
-  // 已经是这个账号在跟踪了，不用重复请求
-  if (changed.accountId === trackedAccountId) return;
-  log(`下拉框切到账号 ${changed.accountId}（${changed.label || '?'}）`);
-  trackAccount(changed.accountId, { force: false }).catch(() => {});
+  // 已经是这个账号在跟踪了，不用重复请求。
+  // 连区域一起比：同 uin 两区同 id，只比 id 会把「切到国际版同名账号」当成没变化。
+  const changedRegion = changed.region || regionOfAccount(changed.accountId);
+  if (changed.accountId === trackedAccountId && changedRegion === trackedRegion) return;
+  log(`下拉框切到账号 ${changed.accountId}（${changed.label || '?'}，${changedRegion}）`);
+  trackAccount(changed.accountId, { force: false, region: changedRegion }).catch(() => {});
 }
 
 /**
@@ -1124,7 +1167,12 @@ function followModelSelection(context, accountId, region = 'cn') {
     const sqlite = loadSqlite();
     if (!db || !sqlite) return false;
 
-    const acct = poolSnapshot.accounts.find((a) => a.id === accountId);
+    const targetRegion = normRegion(region);
+    // 同 uin 两区同 id → 必须连区域一起匹配，否则可能拿到另一个区域的昵称
+    const acct =
+      poolSnapshot.accounts.find(
+        (a) => a.id === accountId && normRegion(a.region) === targetRegion,
+      ) || poolSnapshot.accounts.find((a) => a.id === accountId);
     const acctName = acct?.name || '';
 
     // ⚠️ 直接对**原库**改，不能「拷一份改完覆盖回去」——
@@ -1145,21 +1193,29 @@ function followModelSelection(context, accountId, region = 'cn') {
           row = conn.prepare('SELECT value FROM ItemTable WHERE key = ?').get(key);
         } catch { continue; }
         const raw = row?.value ? String(row.value).trim() : '';
-        const m = /@([0-9A-Za-z_-]{6,64})\|(.+)$/.exec(raw);
+        const m = ACCOUNT_MODEL_SUFFIX_RE.exec(raw);
         if (!m) continue;
+        const prev = modelIdFromMatch(m);
         const head = raw.slice(0, m.index);
         const vendor = head.slice(0, head.indexOf('/') + 1); // 'workbuddy/'
         if (!/^workbuddy\/$/.test(vendor)) continue; // 不是我们的模型
-        if (m[1] === accountId) continue; // 已经在这个账号上
+        // 已经在这个账号上就跳过。区域也要一致才算「已经」——
+        // 同 uin 国内外两区同 id，光比 id 会把「换到国际版同名账号」当成没变化。
+        if (prev.accountId === accountId && (prev.region || targetRegion) === targetRegion) continue;
 
-        const model = m[2].trim();
-        // 只换「账号名 + id」两段，vendor 前缀和模型名保持原样。
-        // 名字拿不到时（幽灵账号 / 快照没刷新）就省掉 ` · 名字` 段。
-        const next = `${vendor}WorkBuddy${acctName ? ` · ${acctName}` : ''}/@${accountId}|${model}`;
+        const model = prev.model.trim();
+        // 组名段按多区域规则重算：换号后可能从国内组跳到国际组，
+        // 组名必须跟着变，否则 VS Code 找不到这个组（单区域时结果与原串一致）。
+        const groupLabel = groupNameFor(
+          { id: accountId, name: acctName, region: targetRegion },
+          poolSnapshot.accounts,
+        );
+        // 模型 id 里必须带区域前缀 —— 这是代理路由的唯一可靠依据
+        const next = `${vendor}${groupLabel}/@${targetRegion}:${accountId}|${model}`;
         try {
           conn.prepare('UPDATE ItemTable SET value = ? WHERE key = ?').run(next, key);
           changedAny = true;
-          log(`下拉框已跟随换号：${key} → @${accountId}|${model}`);
+          log(`下拉框已跟随换号：${key} → @${targetRegion}:${accountId}|${model}`);
         } catch (e) {
           log(`写入 ${key} 失败：` + (e?.message || e));
         }
@@ -1218,13 +1274,14 @@ function seedTrackedAccountFromSelection(context) {
     // 而我们就是想让它用这个账号去取）
     trackedAccountId = picked.accountId;
     // 区域也要跟上：账号可能在 global，用 cn 去查必然 404。
-    // 此时 poolSnapshot 已经就绪（调用点在 refreshPoolSnapshot 之后）。
-    const hit = poolSnapshot.accounts.find((a) => a.id === picked.accountId);
-    if (hit?.region) trackedRegion = normRegion(hit.region);
+    // 优先用模型 id 前缀里的区域（同 uin 两区同 id 时，快照里查出来的不可靠），
+    // 其次才查 poolSnapshot（调用点在 refreshPoolSnapshot 之后，通常已就绪）。
+    trackedRegion = regionOfAccount(picked.accountId, picked.region);
     log(`启动时跟随下拉框选中账号：${picked.accountId}（${picked.label || '?'}，${trackedRegion}）`);
 
-    // 同时把监听器的基线对齐，避免它随后又把状态「改回」别的账号
-    selectedModelSig = `${picked.accountId}|${picked.model}`;
+    // 同时把监听器的基线对齐，避免它随后又把状态「改回」别的账号。
+    // ⚠️ 格式必须和 sigOf() 一致（含区域），否则第一轮就误判为「有变化」。
+    selectedModelSig = `${picked.region || trackedRegion}:${picked.accountId}|${picked.model}`;
     return true;
   } catch (e) {
     log('启动时读取选中模型失败：' + (e?.message || e));
@@ -1285,10 +1342,15 @@ function startSelectedModelWatch(context) {
     // 否则第一轮轮询会以为自己「发现了变化」而白跑一次。
     // 取值用「当前跟踪的账号」+ 该入口记录的 model；两者都没有就留空。
     let baseModel = '';
+    let baseRegion = trackedRegion;
     for (const [, v] of init) {
-      if (v && v.accountId === trackedAccountId) { baseModel = v.model || ''; break; }
+      if (v && v.accountId === trackedAccountId) {
+        baseModel = v.model || '';
+        baseRegion = v.region || trackedRegion;
+        break;
+      }
     }
-    selectedModelSig = trackedAccountId ? `${trackedAccountId}|${baseModel}` : '';
+    selectedModelSig = trackedAccountId ? `${baseRegion}:${trackedAccountId}|${baseModel}` : '';
     log(`模型选择监听：基线已建立（跟踪 ${trackedAccountId || '无'}）`);
   } catch (e) {
     log('建立模型选择基线失败：' + (e?.message || e));
@@ -1446,9 +1508,32 @@ function writeModelsConfig(file, list) {
   }
 }
 
-// 组名里不能有奇怪字符，且要能稳定地反查回账号 id
-function groupNameFor(account) {
-  return `${GROUP_PREFIX} · ${account.name}`;
+// 组名里不能有奇怪字符，且要能稳定地反查回账号 id。
+//
+// ⚠️ 必须带区域标识（2026-12-12 修 issue #1 时发现）：
+//    国内站和国际站可能有**同名账号**（比如同一个人两边都注册了「初見」）。
+//    只按昵称命名会让两个组重名 → VS Code 认为它们是同一个组 →
+//    两个账号的模型混在一起，用户分不清哪个模型花哪个账号的钱。
+const REGION_BADGE = { cn: '国内', global: '国际' };
+
+/**
+ * @param {object} account 账号（至少要有 name / id / region）
+ * @param {Array} [allAccounts] 全部账号，用于判断「是不是多区域」。
+ *        不传就看 `poolSnapshot`；两者都没有时保守地按单区域处理。
+ */
+function groupNameFor(account, allAccounts) {
+  const region = normRegion(account?.region);
+  const badge = REGION_BADGE[region];
+  const nick = String(account?.name || account?.id || '').trim();
+  // 只在有多个区域时才加前缀 —— 纯国内用户看到的组名保持原样，
+  // 不给他们增加视觉噪音。
+  const pool = Array.isArray(allAccounts) ? allAccounts : poolSnapshot.accounts;
+  const multiRegion = Array.isArray(pool) && pool.some(
+    (a) => normRegion(a.region) !== region,
+  );
+  return multiRegion
+    ? `${GROUP_PREFIX} · ${badge} · ${nick}`
+    : `${GROUP_PREFIX} · ${nick}`;
 }
 
 function isOurGroup(g) {
@@ -1511,13 +1596,16 @@ function syncAccountGroups(context, accounts) {
   const want = [];
   const seenName = new Set(others.map((g) => `${g.vendor}:${g.name}`));
   for (const a of accounts) {
-    const name = groupNameFor(a);
+    const name = groupNameFor(a, accounts);
     if (seenName.has(`${VENDOR}:${name}`)) continue;
     seenName.add(`${VENDOR}:${name}`);
     want.push({
       name,
       vendor: VENDOR,
       workbuddyAccount: a.id,
+      // 显式记下区域：provider 侧要按它决定「这个组该显示哪些模型」，
+      // 不能只靠账号 id（同名账号 id 不同，但名字相同容易混淆）
+      workbuddyRegion: normRegion(a.region),
     });
   }
 
@@ -1583,11 +1671,12 @@ async function autoSyncGroups(context, { silent = true } = {}) {
  *   · 登录成功后清模型缓存、清账号数缓存、补分组、刷积分
  */
 async function cmdLogin(context, provider) {
-  // ① 选区域
+  // ① 选区域（国际站有两个品牌域，token 不跨域通用，必须让用户选对）
   const regionPick = await vscode.window.showQuickPick(
     [
       { label: '国内版（CodeBuddy 账号）', description: 'www.codebuddy.cn', region: 'cn', recommended: true },
       { label: '国际版（WorkBuddy 账号）', description: 'www.workbuddy.ai', region: 'global' },
+      { label: '国际版（CodeBuddy 账号）', description: 'www.codebuddy.ai — 用 CodeBuddy 国际站注册的账号', region: 'global', base: 'https://www.codebuddy.ai' },
     ],
     { placeHolder: '选择要登录的区域' }
   );
@@ -1604,7 +1693,7 @@ async function cmdLogin(context, provider) {
   // ② 发起登录
   let started;
   try {
-    started = await oauthStart(region);
+    started = await oauthStart(region, regionPick.base);
   } catch (e) {
     vscode.window.showErrorMessage('WorkBuddy：发起登录失败 — ' + (e?.message || e));
     return;
@@ -2487,8 +2576,14 @@ async function promptLoginOnce(context, force = false) {
 }
 
 // ── OAuth 登录 ────────────────────────────────────────────────────
-async function oauthStart(region) {
-  return proxyJson('/auth/start', { body: { region }, timeout: 35_000 });
+async function oauthStart(region, base) {
+  const body = { region };
+  // 国际站有两个品牌域，token 不跨域通用（上游 globalBase() 注释）：
+  //   www.workbuddy.ai  —— WorkBuddy 桌面端 / 默认
+  //   www.codebuddy.ai  —— CodeBuddy CLI 系
+  // 只有 global 才允许指定 base；cn 固定走 www.codebuddy.cn。
+  if (base && normRegion(region) === 'global') body.base = base;
+  return proxyJson('/auth/start', { body, timeout: 35_000 });
 }
 
 async function oauthPoll(loginId, region) {
@@ -2503,7 +2598,10 @@ const CACHE_MS = 60_000;
 async function fetchModels(force = false) {
   if (!force && cachedModels && Date.now() - cachedAt < CACHE_MS) return cachedModels;
 
-  const url = getProxyUrl() + '/models?perAccount=1';
+  // ⚠️ all=1：把国际站账号的模型也拉进来（issue #1）。
+  //    早先不带区域，代理默认只返回 cn 的模型 —— 国际账号登录成功，
+  //    但下拉框里永远看不到它的模型。
+  const url = getProxyUrl() + '/models?perAccount=1&all=1';
   log('GET', url);
   const res = await fetch(url, {
     headers: { authorization: 'Bearer ' + getApiKey(), accept: 'application/json' },
@@ -2514,7 +2612,8 @@ async function fetchModels(force = false) {
   const list = Array.isArray(j.data) ? j.data : [];
   cachedModels = list;
   cachedAt = Date.now();
-  log(`拿到 ${list.length} 个模型`);
+  const regions = [...new Set(list.map((m) => m.account_region).filter(Boolean))];
+  log(`拿到 ${list.length} 个模型${regions.length > 1 ? `（区域：${regions.join(' + ')}）` : ''}`);
   return list;
 }
 
@@ -2598,18 +2697,12 @@ function readConfiguredEffort(options) {
 // deepseek-v4.1-flash（×0.11）的约 15 倍，hy4flash-free（×0.00）完全免费。
 // 用户不看到这个数字，就只能靠「积分好像掉得快」来猜。
 //
-// 代理是旧版（没有这个字段）时返回空串，行为与以前一致。
-function modelMultiplierLabel(m) {
-  // 促销生效时显示折后价（"限时免费"，就是 ×0.00）
-  const eff = m?.effective_credit_multiplier_label;
-  if (typeof eff === 'string' && eff) {
-    return m?.promotion?.label ? `${eff}（${m.promotion.label}）` : eff;
-  }
-  const label = m?.credit_multiplier_label;
-  if (typeof label === 'string' && label) return label;
-  // 老代理 / 上游没给倍率
-  return '';
-}
+// ⚠️ 倍率现在直接拼进**模型名**（`DeepSeek-V4.1-Flash（×0.11）`），
+//    不再走 `detail`。原因见 provideLanguageModelChatInformation 里的注释：
+//    tooltip 只从 `detail` 取上下文那一段，倍率放进去看不到。
+//
+// 这个函数保留给「倍率一览」（钱包 → 操作 → 模型积分倍率一览）之外的
+// 零散展示点用；下拉框本身不用它。
 
 /** tooltip 里的倍率说明（多行）。没有倍率信息就返回空串。 */
 function modelRateHint(m) {
@@ -2623,6 +2716,23 @@ function modelRateHint(m) {
       lines.push(`上游原值：${m.credits.trim()}`);
     }
   }
+
+  // 档位预设（快速 / 均衡 / 极致 / Fast / Balanced …）：目录给的倍率是
+  // 「档位名义价」，实际由服务端决定落哪个模型 —— 实测国内「快速」标 ×0.15
+  // 却走免费的 hy4-flash-free，「均衡」和「极致」落到同一个 hy4。
+  // 不说清楚的话，用户会按倍率选一个其实不准的档位。
+  if (m?.is_preset === true) {
+    lines.push('这是「档位预设」：由服务端按负载/策略挑具体模型，倍率只是名义价。');
+    if (typeof m.preset_observed === 'string' && m.preset_observed) {
+      const isFreeTarget = m.preset_observed === 'hy4-flash-free';
+      lines.push(
+        `　实测落到：${m.preset_observed}` +
+        (isFreeTarget ? '（该模型本身免费，所以实际可能不扣积分）' : '') +
+        ' —— 会变，仅供参照'
+      );
+    }
+  }
+
   const promo = m?.promotion;
   if (promo && typeof promo === 'object') {
     const until = promo.until ? fmtDay(promo.until) : '';
@@ -3115,6 +3225,9 @@ class WorkBuddyProvider {
     //    所以：只要配置文件里已有我们的分组，默认调用就返回空数组。
     const groupName = typeof options?.group === 'string' ? options.group : '';
     const wantAccount = String(options?.configuration?.workbuddyAccount ?? '').trim();
+    // 分组所属区域（syncAccountGroups 写入）。老配置没有这个字段 → ''，
+    // 过滤时退回「只按账号匹配」的旧行为。
+    const wantRegion = normRegionOrEmpty(options?.configuration?.workbuddyRegion);
 
     // 诊断：把每次调用都记下来（排查「启动时混组」用，2026-11-22）
     const hasGroups = hasAccountGroups(this._context);
@@ -3175,9 +3288,18 @@ class WorkBuddyProvider {
 
     // 带账号的分组：只保留该账号的模型（workbuddyAccount 可以填 id 或昵称）
     if (wantAccount) {
-      const hit = chat.filter(
-        (m) => m.account_id === wantAccount || m.account_name === wantAccount
-      );
+      // ⚠️ 必须连区域一起匹配。`workbuddyAccountId()` 不看区域，同一个 uin
+      //    在国内站和国际站算出来的 id 完全相同 —— 只按 id 过滤会让
+      //    「国内 · 初見」组里出现国际站的模型（反之亦然），用户根本分不清
+      //    哪个模型花哪个区的积分（issue #1）。
+      //    `wantRegion` 为空 = 老配置（没有 workbuddyRegion 字段），退回只按账号匹配。
+      const hit = chat.filter((m) => {
+        const byAccount = m.account_id === wantAccount || m.account_name === wantAccount;
+        if (!byAccount) return false;
+        if (!wantRegion) return true;
+        // 老代理没有 account_region 字段 → 视为与分组同区（保持旧行为）
+        return !m.account_region || m.account_region === wantRegion;
+      });
       if (hit.length) {
         chat = hit;
       } else {
@@ -3192,7 +3314,37 @@ class WorkBuddyProvider {
       // base_name 是代理给的「不带账号后缀」的干净模型名；老版本代理没有这个
       // 字段，用 base_id / id 兜底。分组里组名已标明账号，名字里不再重复。
       const clean = m.base_name || m.base_id || m.id;
-      const name = wantAccount ? clean : `${clean} · ${m.account_name || ''}`.replace(/ · $/, '');
+
+      // ── 名字后缀：倍率 + 预设的真实模型 ──────────────────────────────
+      //
+      // 为什么放在**名字**里而不是 `detail` 里（2026-12-12 用户要求）：
+      //   VS Code 模型下拉框的 tooltip 渲染的是
+      //     `名称 · <configurationSchema 当前值> · <上下文>`，
+      //   其中「标准」是思考档位的当前选中值（high 的 label），
+      //   `detail` 只被用来取上下文那一小段。所以把倍率塞进 `detail`
+      //   在 tooltip 里根本看不到 —— 只有放进 `name` 才两处都可见。
+      //
+      // 免费写「×0」而不是「免费」：用户明确要求，且「×0」和 ×0.11 / ×1.62
+      // 是同一套量纲，一眼能比大小。
+      //
+      // ⚠️ 预设（快速/均衡/极致…）的倍率是「档位名义价」——实测国内「快速」标
+      //    ×0.15 实际走免费的 hy4-flash-free。所以加「≈」表明不是精确值。
+      const mult = typeof m.credit_multiplier === 'number' ? m.credit_multiplier : null;
+      const isPreset = m.is_preset === true;
+      const multTag = mult === null ? '' : `${isPreset ? '≈' : ''}×${mult}`;
+      // 预设别名：括号里补真实模型。`preset_observed` 由代理按**区域**给出
+      // （只有国内站有 —— 国际站的 fast/balanced/primary/max 是独立模型，
+      //  不是别名，不能标「真实模型」）。
+      const realTag = isPreset && typeof m.preset_observed === 'string' && m.preset_observed
+        ? m.preset_observed
+        : '';
+
+      const tags = [realTag, multTag].filter(Boolean);
+      const baseName = tags.length ? `${clean}（${tags.join(' · ')}）` : clean;
+      const name = wantAccount
+        ? baseName
+        : `${baseName} · ${m.account_name || ''}`.replace(/ · $/, '');
+
       // 思考档位面板：只对「上游声明了 reasoning 能力」的模型出现。
       // 旧版 VS Code 会忽略这个字段，行为退回默认档。
       const thinkSchema = buildThinkingSchema(m);
@@ -3200,17 +3352,16 @@ class WorkBuddyProvider {
         ? `\n思考档位：${thinkSchema.properties.reasoningEffort.enum.length} 档可选`
         : '';
       // 积分倍率：同一次对话 kimi-k3-1（×1.62）花的是 deepseek-v4.1-flash
-      // （×0.11）的 15 倍。下拉框里直接显示，用户才可能注意到这件事。
-      const multLabel = modelMultiplierLabel(m);
+      // （×0.11）的 15 倍。名字里已经带 ×N，这里只补充说明。
       const rateHint = modelRateHint(m);
       return {
         id: m.id,
         name,
         family: 'workbuddy',
         version: '1.0.0',
-        detail: `${Math.round(ctx / 1000)}k 上下文${multLabel ? ` · ${multLabel}` : ''} · WorkBuddy`,
+        detail: `${Math.round(ctx / 1000)}k 上下文 · WorkBuddy`,
         tooltip:
-          `${clean}\n${ctx} 上下文 / ${maxOut} 输出\nWorkBuddy 积分计费` +
+          `${baseName}\n${ctx} 上下文 / ${maxOut} 输出\nWorkBuddy 积分计费` +
           rateHint +
           (m.account_name ? `\n账号：${m.account_name}${m.account_current ? '（桌面端当前选中）' : ''}` : '') +
           (groupName ? `\n分组：${groupName}` : '') +
@@ -3263,9 +3414,11 @@ class WorkBuddyProvider {
 
     log('POST', url, 'model=' + model.id, 'tools=' + (tools?.length ?? 0));
 
-    // 跟上用户实际选的账号（不阻塞请求，失败也不影响对话）
+    // 跟上用户实际选的账号（不阻塞请求，失败也不影响对话）。
+    // 区域取模型 id 前缀里的那个 —— 同 uin 两区同 id 时，
+    // 只有前缀能区分这是国际站的模型还是国内站的模型。
     if (parsed) {
-      trackAccount(parsed.accountId).catch(() => {});
+      trackAccount(parsed.accountId, { region: parsed.region }).catch(() => {});
     }
 
     const ac = new AbortController();
@@ -3435,8 +3588,11 @@ class WorkBuddyProvider {
     //    主路径现在是监听 state.vscdb，这里只作为「对端调用时顺手对齐」。
     const idStr = typeof model === 'string' ? model : (model?.id ?? '');
     const parsed = parseAccountModelId(idStr);
-    if (parsed && parsed.accountId !== trackedAccountId) {
-      trackAccount(parsed.accountId, { force: false }).catch(() => {});
+    if (parsed) {
+      const wantRegion = parsed.region || regionOfAccount(parsed.accountId);
+      if (parsed.accountId !== trackedAccountId || wantRegion !== trackedRegion) {
+        trackAccount(parsed.accountId, { force: false, region: wantRegion }).catch(() => {});
+      }
     }
 
     if (typeof text === 'string') return estimateTokens(text);
