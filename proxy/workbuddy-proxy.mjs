@@ -2298,12 +2298,13 @@ function resolveModel(name, region = 'cn') {
 // ── 上游请求 ──────────────────────────────────────────────────────────────
 
 // ↓↓↓ 以下 header 构造全部照抄 dsh-connect-workbuddy 的 host-heartbeat-*.js ↓↓↓
-// 常量来源：host-heartbeat-BtMcdOIa.js
-//   CLIENT_UA     @2308  "CLI/2.63.2 CodeBuddy/2.63.2"
-//   PRODUCT_UA    @2346  "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"
-//   commonHeaders @3122
-//   chatHeaders   @3148
-//   conversationHeaders @3086（对话身份三元组，缺失会 11128）
+// ⚠️ 这里只抄**常量值**，不抄行号 —— 上游每次发版行号都会漂。
+//    核对方式：在 lib/host-heartbeat-*.js 里搜 `const CLIENT_UA =` / `const PRODUCT_UA =`。
+//    5.38.17 实测：两个常量仍是 "CLI/2.63.2 CodeBuddy/2.63.2" 与
+//    "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0"（与 5.38.14 完全一致）。
+//    上游注释还说明「版本后缀是惰性的」——`WorkBuddy/1.0.0 CLI/2.63.2 CodeBuddy/2.63.2`
+//    返回同样的文档，真正决定下发哪份目录的是 UA 的**结构**（带不带 CLI 段、带不带
+//    WorkBuddy 段），不是版本号。所以这几个常量没变就不必跟着改。
 const CLIENT_UA = 'CLI/2.63.2 CodeBuddy/2.63.2';
 const PRODUCT_UA = 'WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0';
 const APP_VERSION = PRODUCT_UA.match(/WorkBuddy\/([^\s]+)/u)?.[1] ?? '5.8.3';

@@ -91,6 +91,13 @@ Copilot 自带的**代码补全**（编辑器里灰色建议，按 Tab 应用）
 > 不需要手动装 Node.js。扩展按「设置里的 `nodePath` → 常见安装路径 → `PATH` →
 > VS Code 自带 Electron」的顺序找运行时，低于 v18 的会被跳过。
 > Insiders / VSCodium / Cursor / Windsurf 也支持。
+>
+> **macOS / Linux 用户**：从 Dock 或 Spotlight 启动的 VS Code 拿不到你 shell 里的
+> `PATH`（只有 `/usr/bin:/bin:/usr/sbin:/sbin`）。所以扩展会主动去常见位置找
+> node —— macOS 那边包括 Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）、
+> MacPorts 和 nvm/fnm 的版本目录；Linux 包括 `/usr/local/bin`、`~/.local/bin`。
+> 都找不到也不要紧，会自动退回 VS Code 自带的 Node（版本够用，只是启动稍慢）。
+> 如果确实想指定，把 `connect-workbuddy.nodePath` 设成 `which node` 的输出即可。
 
 **步骤**
 

@@ -138,31 +138,97 @@ function resolveNodeBinary() {
   const custom = String(cfg.get('nodePath') || '').trim();
   const tried = [];
 
-  // ① 用户显式指定的路径 —— 版本不够也照用，但要在日志里讲清楚
+  // ① 用户显式指定的路径 —— 版本不够也照用（用户可能比探测更清楚），
+  //    但**跑不起来**的路径不能照用：那等于保证启动失败。
   if (custom && fs.existsSync(custom)) {
     const major = nodeMajorVersion(custom);
-    if (major && major < MIN_NODE_MAJOR) {
-      log(`⚠ 设置的 nodePath（${custom}）是 v${major}，低于要求的 v${MIN_NODE_MAJOR}，可能启动失败`);
+    // ⚠️ major === 0 表示「-v 执行失败」，不是「版本是 0」。
+    //    早先只判 `major && major < MIN` —— 0 被短路跳过 → 静默返回这个
+    //    根本跑不起来的路径，代理在 import 阶段崩，而报错信息只会说
+    //    「模块找不到」，完全指不到「你配的 nodePath 是坏的」。
+    //    macOS 上指向 wrapper 脚本、nvm/fnm 的坏 shim 都会触发。
+    if (major === 0) {
+      log(`⚠ 设置的 nodePath（${custom}）无法执行 \`-v\`，忽略该设置并继续探测`);
       output?.appendLine(
-        `⚠ connect-workbuddy.nodePath 指向 Node v${major}，本扩展需要 v${MIN_NODE_MAJOR}+。` +
-        `请升级 Node，或清空该设置改用 VS Code 自带的 Electron。`
+        `⚠ connect-workbuddy.nodePath 指向的 Node（${custom}）无法执行（\`-v\` 失败）。` +
+        `可能不是真正的 node 二进制（nvm/fnm shim、包装脚本），已忽略并继续自动探测。`
       );
+    } else {
+      if (major < MIN_NODE_MAJOR) {
+        log(`⚠ 设置的 nodePath（${custom}）是 v${major}，低于要求的 v${MIN_NODE_MAJOR}，可能启动失败`);
+        output?.appendLine(
+          `⚠ connect-workbuddy.nodePath 指向 Node v${major}，本扩展需要 v${MIN_NODE_MAJOR}+。` +
+          `请升级 Node，或清空该设置改用 VS Code 自带的 Electron。`
+        );
+      }
+      return { cmd: custom, args: [], env: {} };
     }
-    return { cmd: custom, args: [], env: {} };
   }
 
-  // ② 常见安装位置（Windows）
-  const probe = [
-    'C:/Program Files/nodejs/node.exe',
-    'C:/Program Files (x86)/nodejs/node.exe',
-  ];
+  // ② 常见安装位置（按平台）
+  //
+  // ⚠️ macOS 必须单独列：从 Dock/Spotlight 启动的 GUI 应用**不读 shell 的
+  //    PATH**，继承到的是 launchd 那一份（通常只有 /usr/bin:/bin:/usr/sbin:/sbin）。
+  //    而 Homebrew 装在 /opt/homebrew/bin（Apple Silicon）或 /usr/local/bin（Intel），
+  //    nvm/fnm 装在 ~/.nvm 或 ~/Library/Application Support/fnm 下 ——
+  //    所以下面第 ③ 步的 `which node` 在 macOS 上**大概率找不到**，必须有这条兜底。
+  //    （Linux 上 GUI 一般也会走 ~/.profile，风险小，但没有统一保证，一并列出。）
+  const home = process.env.HOME || process.env.USERPROFILE || '';
+  const probe = [];
+  if (process.platform === 'win32') {
+    probe.push('C:/Program Files/nodejs/node.exe', 'C:/Program Files (x86)/nodejs/node.exe');
+  } else if (process.platform === 'darwin') {
+    probe.push(
+      '/opt/homebrew/bin/node',   // Apple Silicon Homebrew
+      '/usr/local/bin/node',      // Intel Homebrew / 官方 pkg 安装
+      '/opt/local/bin/node',      // MacPorts
+    );
+    // nvm / fnm：装在用户目录下，只有真正有版本目录时才会命中
+    if (home) {
+      try {
+        const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+        if (fs.existsSync(nvmDir)) {
+          // 按版本号降序取最新的那个（nvm 目录名形如 v20.11.0）
+          const vers = fs.readdirSync(nvmDir)
+            .filter((n) => /^v\d+/.test(n))
+            .sort((a, b) => {
+              const pa = a.slice(1).split('.').map(Number);
+              const pb = b.slice(1).split('.').map(Number);
+              return (pb[0] - pa[0]) || (pb[1] - pa[1]) || (pb[2] - pa[2]);
+            });
+          for (const v of vers) probe.push(path.join(nvmDir, v, 'bin', 'node'));
+        }
+      } catch { /* 没有 nvm，正常 */ }
+      probe.push(
+        // fnm 的默认目录（别名目录总是指向当前默认版本）
+        path.join(home, 'Library', 'Application Support', 'fnm', 'aliases', 'default', 'bin', 'node'),
+        // 常见的手动安装
+        path.join(home, '.local', 'bin', 'node'),
+      );
+    }
+  } else {
+    probe.push(
+      '/usr/local/bin/node',
+      '/usr/bin/node',
+      '/usr/local/lib/nodejs/bin/node',
+    );
+    if (home) probe.push(path.join(home, '.local', 'bin', 'node'));
+  }
+
   for (const p of probe) {
-    if (!fs.existsSync(p)) continue;
-    tried.push(p + ' → v' + (nodeMajorVersion(p) || '?'));
-    if (nodeMajorVersion(p) >= MIN_NODE_MAJOR) return { cmd: p, args: [], env: {} };
+    if (!p || !fs.existsSync(p)) continue;
+    const major = nodeMajorVersion(p);
+    tried.push(p + ' → v' + (major || '?'));
+    if (major >= MIN_NODE_MAJOR) return { cmd: p, args: [], env: {} };
   }
 
   // ③ 从 PATH 里找（Linux / macOS 主要靠这条）
+  //
+  // ⚠️ `which node` 在 macOS 上常常返回 **nvm/fnm 的 shim 脚本**而不是真正的
+  //    二进制。shim 本身是个 shell 脚本，能跑 `-v`（因为里面有 exec），
+  //    但它依赖 $NVM_DIR 等环境变量 —— 我们 spawn 时用的是 `{...process.env}`，
+  //    在 GUI 启动的场景里这些变量并不存在，于是「探测时能用、真启动时崩」。
+  //    处理：优先返回解析过 symlink 的真实路径；解析不出来就原样用（至少比没有强）。
   try {
     const which = process.platform === 'win32' ? 'where' : 'which';
     const out = execFileSync(which, ['node'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
@@ -171,9 +237,20 @@ function resolveNodeBinary() {
       if (!fs.existsSync(first)) continue;
       const major = nodeMajorVersion(first);
       tried.push(first + ' → v' + (major || '?'));
-      if (major >= MIN_NODE_MAJOR) return { cmd: first, args: [], env: {} };
+      if (major >= MIN_NODE_MAJOR) {
+        // 尝试解析成真实二进制。realpathSync 失败（悬空链接）就退回原路径。
+        let resolved = first;
+        try {
+          resolved = fs.realpathSync(first);
+        } catch { /* 保持原路径 */ }
+        // 只有解析后仍能执行才采用；否则说明是个依赖环境的 shim，原样返回
+        if (resolved !== first && nodeMajorVersion(resolved) >= MIN_NODE_MAJOR) {
+          return { cmd: resolved, args: [], env: {} };
+        }
+        return { cmd: first, args: [], env: {} };
+      }
     }
-  } catch { /* PATH 里没有 node，正常 */ }
+  } catch { /* PATH 里没有 node（或没有 which），正常 */ }
 
   // ④ 兜底：VS Code 自带的 Electron 以 node 模式运行。
   //    它的 Node 版本跟着 VS Code 走，1.116 已经是很新的 Node，够用。
@@ -1319,8 +1396,13 @@ function startSelectedModelWatch(context) {
     log('无法监听 state.vscdb，改为纯轮询：' + (e?.message || e));
   }
 
-  selectedModelTimer = setInterval(() => pollSelectedModel(context), SELECTED_MODEL_POLL_MS);
-  if (typeof selectedModelTimer.unref === 'function') selectedModelTimer.unref();
+  // ⚠️ 轮询定时器只能在**函数末尾建一次**。
+  //
+  //    早先这里也建了一次，末尾「先建立基线」之后又建了一次 —— 后一次覆盖了
+  //    变量，前一个 timer 再也没有任何引用能拿到，`stop()` 只清得掉后一个。
+  //    结果是每次重新初始化都泄漏一个永久 setInterval（虽然 unref 了不会
+  //    阻止进程退出，但每次重连都白跑一次 pollSelectedModel，且闭包里的
+  //    context 一直不释放）。基线建立不需要定时器配合，所以只留末尾那次。
 
   context.subscriptions.push({ dispose: stop });
 
@@ -4430,7 +4512,14 @@ async function activate(context) {
     context.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration(SECTION + '.creditsRefreshSeconds')) startTimer();
-        if (e.affectsConfiguration(SECTION + '.showCreditsInStatusBar')) refreshCreditsStatus({ quiet: true });
+        // ⚠️ 必须 catch：这是个事件回调，没人 await 它。代理没起来 / 网络抖动时
+        //    refreshCreditsStatus 会 reject，未捕获的 rejection 在扩展宿主里
+        //    只会打印一行警告，用户侧表现为「勾了开关但状态栏没变化」且毫无提示。
+        if (e.affectsConfiguration(SECTION + '.showCreditsInStatusBar')) {
+          refreshCreditsStatus({ quiet: true }).catch((err) => {
+            log('切换状态栏积分显示失败：' + (err?.message || err));
+          });
+        }
       })
     );
 
@@ -4446,6 +4535,14 @@ async function activate(context) {
 }
 
 function deactivate() {
+  // 先停掉所有定时器/监听：它们都 unref() 过，不会阻止进程退出，
+  // 但在「禁用扩展但窗口不关」的场景下会继续跑（空转 + 拿着 context 闭包）。
+  // 这里做一次确定性清理，不依赖 subscriptions 的 dispose 顺序。
+  try { if (creditsTimer) { clearInterval(creditsTimer); creditsTimer = null; } } catch { /* ignore */ }
+  try { if (selectedModelTimer) { clearInterval(selectedModelTimer); selectedModelTimer = null; } } catch { /* ignore */ }
+  try { if (selectedModelWatcher) { selectedModelWatcher.close(); selectedModelWatcher = null; } } catch { /* ignore */ }
+  try { clearTimeout(global.__wbSelDeb); } catch { /* ignore */ }
+
   // 只杀自己拉起的那个；复用外部代理时 child 为 null，不动它
   if (proxyState.child) {
     const child = proxyState.child;
